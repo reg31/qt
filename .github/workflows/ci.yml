@@ -25,6 +25,7 @@ env:
   EXTRA_FLAGS: -no-feature-qml-network -no-feature-qml-ssl -no-feature-quickcontrols2-fusion
   QT_BASE_CHERRY_PICK: 524178 644402 764522 764523 792298 792299 789669 795528 786229
   QT_DECLARATIVE_CHERRY_PICK: 622692 695153 793330 789265 779603 795159 795344 # 793429 794774 794775
+  QT_SHADERTOOLS_CHERRY_PICK: 786227
     
 on:
   workflow_dispatch:
@@ -126,6 +127,7 @@ jobs:
 
           [ -z "$QT_BASE_CHERRY_PICK" ] || apply_changes qtbase $QT_BASE_CHERRY_PICK
           [ -z "$QT_DECLARATIVE_CHERRY_PICK" ] || apply_changes qtdeclarative $QT_DECLARATIVE_CHERRY_PICK
+          [ -z "$QT_SHADERTOOLS_CHERRY_PICK" ] || apply_changes qtshadertools $QT_SHADERTOOLS_CHERRY_PICK
     
       - name: Experimental library improvement
         shell: bash
@@ -379,6 +381,7 @@ jobs:
 
           [ -z "$QT_BASE_CHERRY_PICK" ] || apply_changes qtbase $QT_BASE_CHERRY_PICK
           [ -z "$QT_DECLARATIVE_CHERRY_PICK" ] || apply_changes qtdeclarative $QT_DECLARATIVE_CHERRY_PICK
+          [ -z "$QT_SHADERTOOLS_CHERRY_PICK" ] || apply_changes qtshadertools $QT_SHADERTOOLS_CHERRY_PICK
           
       - name: Experimental library improvement
         shell: bash
