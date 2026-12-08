@@ -94,6 +94,21 @@ jobs:
           vulkan-query-version: latest
           vulkan-components: Vulkan-Headers, Vulkan-Loader
           vulkan-use-cache: true
+
+      - name: Install DXC for Qt shaders
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP "qt-dxc-$([guid]::NewGuid())"
+          nuget install Microsoft.Direct3D.DXC `
+            -Source https://api.nuget.org/v3/index.json `
+            -ExcludeVersion -OutputDirectory $tools -NonInteractive -NoHttpCache
+          if ($LASTEXITCODE -ne 0) { throw 'DXC NuGet install failed' }
+      
+          $bin = Join-Path $tools 'Microsoft.Direct3D.DXC\build\native\bin\x64'
+          & (Join-Path $bin 'dxc.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'DXC failed to start' }
+      
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin -Encoding utf8
    
       - name: Initialize Qt submodules
         run: init-repository.bat ${{ env.INIT_FLAGS }}
