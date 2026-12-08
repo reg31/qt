@@ -32,6 +32,7 @@
 #include <span>
 #include <typeinfo>
 #include <unordered_map>
+#include <utility>
 
 QT_BEGIN_NAMESPACE
 
@@ -42,7 +43,7 @@ Q_LOGGING_CATEGORY(lcGpuRenderer, "qt.scenegraph.renderer.gpu")
 // A transform node is promoted to a root when at least this many renderable
 // (geometry or render) nodes move with it; a moving promoted subtree costs
 // one 64-byte patch.
-static const int rootPromotionThreshold = 16;
+static constexpr int rootPromotionThreshold = 16;
 
 // Must match textures[] in uberquad.frag, even when strict texturing limits
 // each set to one active texture. Unused shader slots bind the dummy texture.
@@ -410,12 +411,6 @@ bool usesGlesRecords(const QRhi *rhi)
 bool usesGlesOrderBuffer(const QRhiBuffer *buffer)
 {
     return buffer && buffer->usage().testFlag(QRhiBuffer::VertexBuffer);
-}
-
-bool isBasicKind(quint32 kindTex)
-{
-    const quint32 kind = kindTex & 0xffu;
-    return kind == quint32(MaterialKind::FlatColor) || kind == quint32(MaterialKind::Texture);
 }
 
 bool readPlainRectColor(const QSGGeometryNode &node, const PrimRecord &prim, quint32 *packedColor)
@@ -3044,16 +3039,15 @@ void Renderer::buildDrawList()
             if (m_curveUnified && family == ArenaFamily::CurveStroke)
                 family = ArenaFamily::CurveFill;
             const bool slow = m_primSlow[i] != SlowNone;
-            if (topo != run.arenaTopology || family != run.arenaFamily || slow != run.slow) {
+            const quint32 primSet = m_primSet[i];
+            const bool newSet = primSet != AnySet && primSet != run.setIndex;
+            if (topo != run.arenaTopology || family != run.arenaFamily || slow != run.slow || newSet) {
                 flushRun();
                 run.arenaTopology = topo;
                 run.arenaFamily = family;
                 run.slow = slow;
-            }
-            const quint32 primSet = m_primSet[i];
-            if (primSet != AnySet && primSet != run.setIndex) {
-                flushRun();
-                run.setIndex = primSet;
+                if (newSet)
+                    run.setIndex = primSet;
             }
             // A subpixel glyph selects dual-source blending for the whole alpha run.
             run.hasSubpixelText |= (m_prims[i].kindTex & 0xffu) == quint32(MaterialKind::SdfTextSubpixel);
@@ -3074,7 +3068,7 @@ void Renderer::buildDrawList()
             auto &buckets = m_opaqueBuckets;
             for (auto &bucket : buckets)
                 bucket.clear();
-            for (quint32 k = m_noOpaquePass ? 0 : paintCount; k-- > 0; ) {
+            for (quint32 k = paintCount; k-- > 0; ) {
                 const quint32 i = m_paintOrder[k];
                 if (!m_primIsOpaque[i])
                     continue;
@@ -3112,7 +3106,8 @@ void Renderer::buildDrawList()
         flushRun();
     };
 
-    addPrims(true);
+    if (!m_noOpaquePass)
+        addPrims(true);
     addPrims(false);
 }
 
@@ -3187,9 +3182,12 @@ void Renderer::classifyRunClips()
         bool single = true;
         records.sceneIsBasic = !records.basicProgramsFailed && std::all_of(m_order.cbegin(), m_order.cend(), [&](quint32 index) {
             const quint32 kindTex = m_prims[index].kindTex;
-            if ((kindTex & 0xffu) == quint32(MaterialKind::Texture) && (kindTex & 0xf00u))
-                single = false;
-            return isBasicKind(kindTex);
+            const quint32 kind = kindTex & 0xffu;
+            if (kind == std::to_underlying(MaterialKind::Texture)) {
+                single &= (kindTex & 0xf00u) == 0;
+                return true;
+            }
+            return kind == std::to_underlying(MaterialKind::FlatColor);
         });
         records.usesOnlyFirstSampler = records.sceneIsBasic && single;
         records.basicUsesScissor = records.sceneIsBasic && mapsAabbToAabb(projectionMatrixWithNativeNDC(0));
@@ -3228,7 +3226,7 @@ void Renderer::buildArenaIndirectData()
 {
     m_arenaIndirectData.clear();
     m_arenaSpans.clear();
-    if (!m_arenaMdiEnabled)
+    if (!m_arenaMdiEnabled || m_arenaVertexData.empty())
         return;
 
     const auto append = [this](const void *data, size_t size) {
@@ -3965,7 +3963,7 @@ void Renderer::applyIncrementalUpdates(QRhiResourceUpdateBatch *rub)
         bool reachable;
     };
     QSGNode *lastParent = nullptr;
-    Inherited last;
+    Inherited last{};
     bool haveLast = false;
     QHash<QSGNode *, Inherited> otherParents;
 
@@ -4195,22 +4193,22 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
                                      QRhiBuffer::UniformBuffer, 80, srbInvalid)) {
         return false;
     }
-    // Arena and slow-path buffers are not in the SRB (plain vertex/index inputs).
+    // Plain vertex/index inputs do not need placeholder buffers for empty arenas.
     const auto ensureDrawBuffer = [&](QRhiBuffer *&buf, QRhiBuffer::UsageFlag usage, size_t size) {
-        return ensureBufferCapacity(m_rhi, buf, QRhiBuffer::Static, usage,
-                                    quint32(size), m_fullUploadPending);
+        return size == 0 || ensureBufferCapacity(m_rhi, buf, QRhiBuffer::Static, usage,
+                                                 quint32(size), m_fullUploadPending);
     };
+    const size_t slowVertexBytes = qMax(m_slowVertexData.size(), m_slowElems.empty() ? size_t{0} : size_t{1});
     bool instanceBufferChanged = false;
-    if ((!m_arenaIndirectData.empty()
-         && !ensureDrawBuffer(m_arenaIndirectBuf, QRhiBuffer::IndirectBuffer, m_arenaIndirectData.size()))
+    if (!ensureDrawBuffer(m_arenaIndirectBuf, QRhiBuffer::IndirectBuffer, m_arenaIndirectData.size())
             || !ensureDrawBuffer(m_arenaVbuf, QRhiBuffer::VertexBuffer, m_arenaVertexData.size())
             || !ensureDrawBuffer(m_arenaIbuf, QRhiBuffer::IndexBuffer, m_arenaIndexData.size())
-            || !ensureDrawBuffer(m_slowVbuf, QRhiBuffer::VertexBuffer, m_slowVertexData.size())
+            || !ensureDrawBuffer(m_slowVbuf, QRhiBuffer::VertexBuffer, slowVertexBytes)
             || !ensureDrawBuffer(m_slowIbuf, QRhiBuffer::IndexBuffer, m_slowIndexData.size())
-            || (m_arenaSupported
+            || (!m_arenaVertexData.empty()
                 && !ensureBufferCapacity(m_rhi, m_arenaInstanceBuf, QRhiBuffer::Static,
                                          QRhiBuffer::VertexBuffer,
-                                         quint32(qMax<size_t>(1, m_prims.size())) * 4,
+                                         quint32(m_prims.size()) * sizeof(quint32),
                                          instanceBufferChanged))) {
         return false;
     }
@@ -4224,9 +4222,9 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     }
     resetOnFailure.dismiss();
     if (instanceBufferChanged) {
-        std::vector<quint32> ids(m_arenaInstanceBuf->size() / 4);
-        std::iota(ids.begin(), ids.end(), 0u);
-        rub->uploadStaticBuffer(m_arenaInstanceBuf, 0, quint32(ids.size()) * 4, ids.data());
+        QVarLengthArray<quint32, 64> ids(m_arenaInstanceBuf->size() / sizeof(quint32));
+        std::ranges::iota(ids, quint32{0});
+        rub->uploadStaticBuffer(m_arenaInstanceBuf, 0, quint32(ids.size()) * sizeof(quint32), ids.constData());
     }
     m_fullUploadPending |= srbInvalid;
 
@@ -4348,22 +4346,21 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
             // (0 for runs that are not culled), first global chunk index.
             // Only quad fast runs are culled; slow and arena draws read the
             // CPU-side order and are untouched by the compute passes.
-            QVarLengthArray<quint32, 256> runTable;
+            using CullRun = std::array<quint32, 4>;
+            static_assert(sizeof(CullRun) == 16);
+            QVarLengthArray<CullRun, 64> runTable(qsizetype(m_runs.size()));
+            auto *row = runTable.data();
             quint32 chunkCursor = 0;
             for (const Run &run : m_runs) {
-                const bool cullable = m_cullActive && !run.slow
-                        && run.arenaTopology == ArenaTopology::None;
+                const bool cullable = !run.slow && run.arenaTopology == ArenaTopology::None;
                 const quint32 chunks = cullable ? (run.count + 255) / 256 : 0;
-                runTable.append(run.base);
-                runTable.append(run.count);
-                runTable.append(chunks);
-                runTable.append(chunkCursor);
+                *row++ = { run.base, run.count, chunks, chunkCursor };
                 chunkCursor += chunks;
             }
             m_cullChunkCount = chunkCursor;
             m_hasCullableRuns = chunkCursor > 0;
             if (!runTable.isEmpty()) {
-                rub->uploadStaticBuffer(m_cullRunBuf, 0, quint32(runTable.size()) * 4,
+                rub->uploadStaticBuffer(m_cullRunBuf, 0, quint32(runTable.size() * sizeof(CullRun)),
                                         runTable.constData());
             }
         }
