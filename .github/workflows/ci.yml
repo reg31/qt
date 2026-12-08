@@ -150,6 +150,7 @@ jobs:
           set -e
           echo "Downloading experimental changes  ..."
           curl -fsSL https://raw.githubusercontent.com/reg31/qt/main/files/qsgthreadedrenderloop.cpp -o qtdeclarative/src/quick/scenegraph/qsgthreadedrenderloop.cpp
+          curl -fsSL https://raw.githubusercontent.com/reg31/qt/main/files/qsggpurenderer.cpp -o qtdeclarative/src/quick/scenegraph/qsggpurenderer.cpp
           echo "Download completed  ..."
           
       - name: Configure
@@ -298,6 +299,7 @@ jobs:
           set -e
           echo "Downloading experimental changes  ..."
           curl -fsSL https://raw.githubusercontent.com/reg31/qt/main/files/qsgthreadedrenderloop.cpp -o qtdeclarative/src/quick/scenegraph/qsgthreadedrenderloop.cpp
+          curl -fsSL https://raw.githubusercontent.com/reg31/qt/main/files/qsggpurenderer.cpp -o qtdeclarative/src/quick/scenegraph/qsggpurenderer.cpp
           echo "Download completed  ..."
           
       - name: Setup Android Tools
@@ -404,6 +406,7 @@ jobs:
           set -e
           echo "Downloading experimental changes  ..."
           curl -fsSL https://raw.githubusercontent.com/reg31/qt/main/files/qsgthreadedrenderloop.cpp -o qtdeclarative/src/quick/scenegraph/qsgthreadedrenderloop.cpp
+          curl -fsSL https://raw.githubusercontent.com/reg31/qt/main/files/qsggpurenderer.cpp -o qtdeclarative/src/quick/scenegraph/qsggpurenderer.cpp
           echo "Download completed  ..."
           
       - name: Configure
@@ -499,6 +502,7 @@ jobs:
           set -e
           echo "Downloading experimental changes  ..."
           curl -fsSL https://raw.githubusercontent.com/reg31/qt/main/files/qsgthreadedrenderloop.cpp -o qtdeclarative/src/quick/scenegraph/qsgthreadedrenderloop.cpp
+          curl -fsSL https://raw.githubusercontent.com/reg31/qt/main/files/qsggpurenderer.cpp -o qtdeclarative/src/quick/scenegraph/qsggpurenderer.cpp
           echo "Download completed  ..."
           
       - name: Extract config folder
