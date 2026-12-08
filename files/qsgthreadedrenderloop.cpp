@@ -1251,6 +1251,10 @@ void QSGThreadedRenderLoop::exposureChanged(QQuickWindow *window)
         Window *w = windowFor(safeWindow);
         if (!w) {
             if (safeWindow->isVisible()) {
+#ifdef Q_OS_ANDROID
+                if (QSGRhiSupport::instance()->rhiBackend() == QRhi::Vulkan)
+                    return;
+#endif
                 QQuickWindow *candidate = safeWindow.data();
                 qCDebug(QSG_LOG_RENDERLOOP) << "pre-warming render thread for" << candidate;
                 auto *wd = QQuickWindowPrivate::get(candidate);
