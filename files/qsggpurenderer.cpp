@@ -59,13 +59,13 @@ static constexpr int sceneStorageBufferCount = 6;
 static constexpr int quadVertexStorageBlocks = 4;   // prim, state, order, root
 static constexpr int quadFragmentStorageBlocks = 4; // prim, state, clip, gradient
 static constexpr int quadCombinedStorageBlocks = quadVertexStorageBlocks + quadFragmentStorageBlocks;
-// Highest fixed storage buffer binding in each of the three shader layouts.
-static constexpr int gradientBufferBinding = 8;
-static constexpr int cullChunkBufferBinding = 9;
-static constexpr int tileEntryBufferBinding = 12;
 using Binding = QRhiShaderResourceBinding;
 
 namespace {
+// Highest fixed storage buffer binding in each of the three shader layouts.
+constexpr int gradientBufferBinding = 8;
+constexpr int cullChunkBufferBinding = 9;
+constexpr int tileEntryBufferBinding = 12;
 constexpr int RecordsPerRow = 256;
 constexpr int PrimTextureBinding = 10;
 constexpr int StateTextureBinding = 11;
@@ -1010,7 +1010,8 @@ void Renderer::logFeatures()
         else
             qCDebug(QSG_LOG_INFO, "  %s: %s", name, enabled ? "enabled" : "disabled");
     };
-    if (usesGlesRecords(m_rhi))
+    const bool gles = usesGlesRecords(m_rhi);
+    if (gles)
         feature("GLES vertex record textures", true, "storage-buffer vertex path unavailable");
 
     if (m_cullEnabled) {
@@ -1019,11 +1020,15 @@ void Renderer::logFeatures()
                     m_cullThreshold);
         else
             feature("GPU culling", true, "no scene size restriction");
+    } else if (qgetenv("QSG_GPU_CULL") == "0") {
+        feature("GPU culling", false, "QSG_GPU_CULL=0");
+    } else if (gles) {
+        feature("GPU culling", false, "requires storage-buffer vertex path");
+    } else if (!m_rhi->isFeatureSupported(QRhi::DrawIndirect)) {
+        feature("GPU culling", false, "QRhi::DrawIndirect unsupported");
     } else {
-        const char *reason = qgetenv("QSG_GPU_CULL") == "0" ? "QSG_GPU_CULL=0"
-                : !m_rhi->isFeatureSupported(QRhi::DrawIndirect) ? "QRhi::DrawIndirect unsupported"
-                : "storage buffer binding 9 unavailable";
-        feature("GPU culling", false, reason);
+        qCDebug(QSG_LOG_INFO, "  GPU culling: disabled (storage buffer binding %d unavailable)",
+                cullChunkBufferBinding);
     }
 
     const char *arenaReason = !arenaRequested() ? "QSG_GPU_ARENA=0"
@@ -1065,16 +1070,17 @@ void Renderer::logFeatures()
             ? "high quality subpixel" : textAA == QSGGlyphNode::LowQualitySubPixelAntialiasing
             ? "low quality subpixel" : "grayscale";
     qCDebug(QSG_LOG_INFO, "  Distance field text AA: %s", mode);
-    const char *tiledDetail;
-    if (m_tiledEnabled)
-        tiledDetail = m_tiledAllowTextureTargets ? "eligible windows and texture targets" : "eligible windows only";
-    else if (m_rhi->resourceLimit(QRhi::MaxFragmentStorageBuffers) < 6)
-        tiledDetail = "requires six fragment storage blocks";
-    else if (m_rhi->resourceLimit(QRhi::MaxStorageBufferBindings) <= tileEntryBufferBinding)
-        tiledDetail = "storage buffer binding 12 unavailable";
-    else
-        tiledDetail = "QSG_GPU_TILED is not 1 or 2";
-    feature("Tiled rendering", m_tiledEnabled, tiledDetail);
+    if (m_tiledEnabled) {
+        feature("Tiled rendering", true,
+                m_tiledAllowTextureTargets ? "eligible windows and texture targets" : "eligible windows only");
+    } else if (m_rhi->resourceLimit(QRhi::MaxFragmentStorageBuffers) < 6) {
+        feature("Tiled rendering", false, "requires six fragment storage blocks");
+    } else if (m_rhi->resourceLimit(QRhi::MaxStorageBufferBindings) <= tileEntryBufferBinding) {
+        qCDebug(QSG_LOG_INFO, "  Tiled rendering: disabled (storage buffer binding %d unavailable)",
+                tileEntryBufferBinding);
+    } else {
+        feature("Tiled rendering", false, "QSG_GPU_TILED is not 1 or 2");
+    }
 }
 
 Renderer::~Renderer()
