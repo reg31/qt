@@ -26,6 +26,22 @@
 
 #include <QtGui/private/qrhi_p.h>
 
+#if defined(Q_OS_ANDROID) && QT_CONFIG(opengl)
+#include <QtCore/qapplicationstatic.h>
+#include <QtCore/qcoreapplication.h>
+#include <QtCore/qcoreevent.h>
+#include <QtCore/qfileinfo.h>
+#include <QtCore/qstandardpaths.h>
+#include <QtCore/qsysinfo.h>
+#include <QtCore/qthread.h>
+#include <QtGui/qguiapplication.h>
+#include <QtGui/qoffscreensurface.h>
+#include <QtGui/qopenglcontext.h>
+#include <QtQml/qqmlengine.h>
+#include <QtQuick/private/qsgrhisupport_p.h>
+#include <rhi/qrhi_platform.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -175,106 +191,110 @@ constexpr char glesSingleNoClipPack[] =
     "68cuhBUZJIcdLi74HA3OeLp0qz3uV/N4PPU9Go//7nvgiQfHPR/xp6Gh9t8ItH5f2NH89Ro3Dr/6P3FHLuc=";
 
 constexpr char glesCompactPack[] =
-    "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";
+    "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";
 
 constexpr char glesCompactAlphaPack[] =
-    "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";
+    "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";
 
 constexpr char glesCompactVertexPack[] =
     "AAAQnnicrVfrb9s2EGea7gG1GIqtK/aRwIBByhzPbycwWhRFUSzfjLTJ10CR6ISNLBl6+LX2H90/s90dKYmyZSfBRoCGdLrf"
@@ -488,7 +508,9 @@ bool supportsCompactGlesMaterial(quint32 kindTex)
     case MaterialKind::Texture:
     case MaterialKind::AtlasTexture:
     case MaterialKind::SdfText:
-        return ((kindTex >> 8u) & 0xfu) < 3u;
+    case MaterialKind::SdfTextOutline:
+    case MaterialKind::SdfTextShifted:
+        return ((kindTex >> 8u) & 0xfu) < shaderTextureCount;
     default:
         return false;
     }
@@ -731,16 +753,159 @@ bool usesGlesRecords(const QRhi *rhi)
 #endif
 }
 
+QRhiVertexInputLayout glesQuadLayout()
+{
+    QRhiVertexInputLayout layout;
+    layout.setBindings({{sizeof(quint32), QRhiVertexInputBinding::PerInstance}});
+    layout.setAttributes({{0, 0, QRhiVertexInputAttribute::UInt, 0}});
+    return layout;
+}
+
+#if defined(Q_OS_ANDROID) && QT_CONFIG(opengl)
+struct GlesStartupProgram
+{
+    QByteArray binary;
+    bool red = false;
+    std::atomic<bool> ready = false;
+
+    static bool compatible(QRhi *rhi)
+    {
+        if (!rhi || !usesGlesRecords(rhi) || !rhi->isFeatureSupported(QRhi::PipelineCacheDataLoadSave))
+            return false;
+        const auto *handles = static_cast<const QRhiGles2NativeHandles *>(rhi->nativeHandles());
+        const auto *context = handles ? handles->context : nullptr;
+        return context && context->isOpenGLES() && context->format().version() >= std::pair{3, 1};
+    }
+
+    void compile(QOffscreenSurface *surface, const QSurfaceFormat &format)
+    {
+        QRhiGles2InitParams params;
+        params.fallbackSurface = surface;
+        params.format = format;
+        const std::unique_ptr<QRhi> rhi(QRhi::create(QRhi::OpenGLES2, &params, QRhi::EnablePipelineCacheDataSave));
+        if (!compatible(rhi.get()) || !Renderer::isSupported(rhi.get(), QSGRendererInterface::RenderMode2D))
+            return;
+        red = rhi->isFeatureSupported(QRhi::RedOrAlpha8IsRed);
+        const auto vs = loadGlesShader(GlesShader::CompactVertex);
+        const auto fs = loadGlesShader(red ? GlesShader::Compact : GlesShader::CompactAlpha);
+        if (!vs.isValid() || !fs.isValid())
+            return;
+
+        const std::unique_ptr<QRhiTexture> texture(rhi->newTexture(QRhiTexture::RGBA8, QSize(1, 1), 1,
+                                                                  QRhiTexture::RenderTarget));
+        if (!texture->create())
+            return;
+        std::unique_ptr<QRhiRenderPassDescriptor> pass;
+        const std::unique_ptr<QRhiTextureRenderTarget> target(rhi->newTextureRenderTarget({texture.get()}));
+        pass.reset(target->newCompatibleRenderPassDescriptor());
+        if (!pass)
+            return;
+        target->setRenderPassDescriptor(pass.get());
+        const std::unique_ptr<QRhiShaderResourceBindings> srb(rhi->newShaderResourceBindings());
+        if (!target->create() || !srb->create())
+            return;
+        const std::unique_ptr<QRhiGraphicsPipeline> pipeline(rhi->newGraphicsPipeline());
+        pipeline->setTopology(QRhiGraphicsPipeline::TriangleStrip);
+        pipeline->setVertexInputLayout(glesQuadLayout());
+        pipeline->setShaderStages({{QRhiShaderStage::Vertex, vs}, {QRhiShaderStage::Fragment, fs}});
+        pipeline->setShaderResourceBindings(srb.get());
+        pipeline->setRenderPassDescriptor(pass.get());
+        if (pipeline->create())
+            binary = rhi->pipelineCacheData();
+    }
+
+    void seed(QRhi *rhi)
+    {
+        if (!ready.exchange(false, std::memory_order_acquire) || binary.isEmpty() || !compatible(rhi)
+                || red != rhi->isFeatureSupported(QRhi::RedOrAlpha8IsRed)
+                || !rhi->pipelineCacheData().isEmpty())
+            return;
+        rhi->setPipelineCacheData(binary);
+        qCDebug(lcGpuRenderer, "Seeded GLES startup program (%lld bytes)", qint64(binary.size()));
+        binary.clear();
+    }
+};
+
+Q_APPLICATION_STATIC(std::shared_ptr<GlesStartupProgram>, glesStartupProgram,
+                     std::make_shared<GlesStartupProgram>())
+
+class GlesStartup final : public QObject
+{
+public:
+    explicit GlesStartup(QCoreApplication *app) : QObject(app)
+    {
+        app->installEventFilter(this);
+        QMetaObject::invokeMethod(this, [this] {
+            if (!worker) {
+                parent()->removeEventFilter(this);
+                deleteLater();
+            }
+        }, Qt::QueuedConnection);
+    }
+
+    ~GlesStartup() override
+    {
+        if (worker)
+            worker->wait();
+    }
+
+private:
+    bool eventFilter(QObject *obj, QEvent *event) override
+    {
+        if (event->type() != QEvent::ChildAdded || !qobject_cast<QQmlEngine *>(obj))
+            return false;
+        parent()->removeEventFilter(this);
+        if (!qobject_cast<QGuiApplication *>(parent()) || QCoreApplication::startingUp()
+                || qgetenv("QSG_RENDERER") != "gpu"
+                || qEnvironmentVariableIntValue("QSG_GPU_GLES_COMPACT") != 1
+                || QSGRhiSupport::instance_internal()->rhiBackend() != QRhi::OpenGLES2
+                || !qEnvironmentVariableIsEmpty("QSG_NO_DEPTH_BUFFER"))
+            return false;
+
+        const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+        const auto cachePath = cacheDir + QStringLiteral("/qtpipelinecache-")
+                + QSysInfo::buildAbi() + QStringLiteral("/qqpc_opengl");
+        if (!cacheDir.isEmpty() && QFileInfo(cachePath).size() > 0)
+            return false;
+
+        auto format = QSurfaceFormat::defaultFormat();
+        format.setRenderableType(QSurfaceFormat::OpenGLES);
+        format.setVersion(3, 1);
+        qCDebug(lcGpuRenderer, "Starting GLES startup program");
+        surface.reset(QRhiGles2InitParams::newFallbackSurface(format));
+        if (!surface || !surface->isValid())
+            return false;
+
+        worker.reset(QThread::create([program = *glesStartupProgram, format = surface->format(),
+                                      fallback = surface.get()] {
+            program->compile(fallback, format);
+            program->ready.store(true, std::memory_order_release);
+            qCDebug(lcGpuRenderer, "Finished GLES startup program");
+        }));
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
+            worker->wait();
+            surface.reset();
+        });
+        connect(worker.get(), &QThread::finished, this, &QObject::deleteLater);
+        worker->start();
+        return false;
+    }
+
+    std::unique_ptr<QOffscreenSurface> surface;
+    std::unique_ptr<QThread> worker;
+};
+
+void watchGlesStartup()
+{
+    if (auto *app = QCoreApplication::instance(); app && QThread::isMainThread())
+        new GlesStartup(app);
+}
+Q_COREAPP_STARTUP_FUNCTION(watchGlesStartup)
+#endif
+
 bool usesGlesOrderBuffer(const QRhiBuffer *buffer)
 {
     return buffer && buffer->usage().testFlag(QRhiBuffer::VertexBuffer);
-}
-
-bool usesGlesOutlineMaterial(const QRhi *rhi, const QVarLengthArray<BuiltPrim, 16> &built)
-{
-    return !built.isEmpty()
-            && (built.front().prim.kindTex & 0xffu) == quint32(MaterialKind::SdfTextOutline)
-            && glesCompactRequested() && usesGlesRecords(rhi);
 }
 
 bool readPlainRectColor(const QSGGeometryNode &node, const PrimRecord &prim, quint32 *packedColor)
@@ -1024,6 +1189,10 @@ Renderer::Renderer(QSGDefaultRenderContext *ctx, QSGRendererInterface::RenderMod
     m_contentGeneration = quint64(generationSeed.fetch_add(1, std::memory_order_relaxed) + 1) << 32;
     Q_ASSERT(m_rhi);
     const bool gles = usesGlesRecords(m_rhi);
+#if defined(Q_OS_ANDROID) && QT_CONFIG(opengl)
+    if (gles && glesStartupProgram.exists())
+        (*glesStartupProgram)->seed(m_rhi);
+#endif
     m_subpixelTextSupported = !gles && m_context->supportsSubpixelTextQuads();
     m_shared = acquireSharedState(ctx, m_rhi);
     m_vertexClipping = m_shared->bindlessLayout
@@ -2761,7 +2930,7 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
 
         QVarLengthArray<BuiltPrim, 16> built;
         const QMatrix4x4 abs = m_roots[ctx.rootSlot].abs * ctx.local;
-        if (forceSlow || !buildPrimsForNode(gn, abs, rub, &built) || usesGlesOutlineMaterial(m_rhi, built)) {
+        if (forceSlow || !buildPrimsForNode(gn, abs, rub, &built)) {
             if (m_structuralWalk) {
                 m_structuralAbort = true;
                 return;
@@ -3675,7 +3844,7 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     });
 
     QVarLengthArray<BuiltPrim, 16> built;
-    if (!buildPrimsForNode(gn, abs, rub, &built) || usesGlesOutlineMaterial(m_rhi, built))
+    if (!buildPrimsForNode(gn, abs, rub, &built))
         return false;
     const quint32 capacity = qMax(span.capacity, span.primCount);
     if (quint32(built.size()) != span.primCount
@@ -4719,9 +4888,7 @@ bool Renderer::ensurePipelines()
                     ? QLatin1StringView(":/qt-project.org/scenegraph/shaders_ng/gpu/uberquad_noclip.frag.qsb")
                     : QLatin1StringView(":/qt-project.org/scenegraph/shaders_ng/gpu/uberquad_noclip_a.frag.qsb"));
             };
-            QRhiVertexInputLayout layout;
-            layout.setBindings({{sizeof(quint32), QRhiVertexInputBinding::PerInstance}});
-            layout.setAttributes({{0, 0, QRhiVertexInputAttribute::UInt, 0}});
+            const auto layout = glesQuadLayout();
             for (size_t i = 0; i < active.size(); ++i) {
                 if (!(missing & (1u << i)))
                     continue;
