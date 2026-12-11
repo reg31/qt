@@ -5123,7 +5123,8 @@ bool Renderer::ensurePipelines()
             records.singleSamplerScissorPipelines = {};
         }
         auto &active = records.activePipelines();
-        unsigned missing = records.requiredPipelines;
+        unsigned missing = compact ? (records.requiredPipelines | records.requiredPipelines >> 2) & 3u
+                                   : records.requiredPipelines;
         for (size_t i = 0; i < active.size(); ++i) {
             if (active[i])
                 missing &= ~(1u << i);
@@ -5195,12 +5196,14 @@ bool Renderer::ensurePipelines()
                     return ensurePipelines();
                 }
                 active[i] = std::move(pipeline);
+                qCDebug(lcGpuRenderer, "created GLES pipeline slot %zu (compact=%d basic=%d scissor=%d)",
+                        i, compact, basic, scissor);
             }
         }
         m_opaquePipeline = active[0].get();
         m_alphaPipeline = active[1].get();
-        m_opaqueNoClipPipeline = active[2].get();
-        m_alphaNoClipPipeline = active[3].get();
+        m_opaqueNoClipPipeline = active[compact ? 0 : 2].get();
+        m_alphaNoClipPipeline = active[compact ? 1 : 3].get();
         m_subpixelPipelinesResolved = true;
     } else if (!ensureBuiltinMaterialPipelines(rt, sampleCount)) {
         return false;
