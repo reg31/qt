@@ -13,12 +13,16 @@
 #include <QtQuick/private/qsgrendernode_p.h>
 #include <QtQuick/private/qsgtexture_p.h>
 
+#include <QtCore/qalgorithms.h>
 #include <QtCore/qbitarray.h>
 #include <QtCore/qbytearray.h>
 #include <QtCore/qelapsedtimer.h>
 #include <QtCore/qmath.h>
 #include <QtCore/qmutex.h>
 #include <QtCore/qscopeguard.h>
+#if defined(Q_OS_ANDROID)
+#include <QtCore/qcryptographichash.h>
+#endif
 
 #include <QtGui/private/qrhi_p.h>
 
@@ -40,29 +44,21 @@ namespace QSGGpuRenderer {
 
 Q_LOGGING_CATEGORY(lcGpuRenderer, "qt.scenegraph.renderer.gpu")
 
-// A transform node is promoted to a root when at least this many renderable
-// (geometry or render) nodes move with it; a moving promoted subtree costs
-// one 64-byte patch.
 static constexpr int rootPromotionThreshold = 16;
 
-// Must match textures[] in uberquad.frag, even when strict texturing limits
-// each set to one active texture. Unused shader slots bind the dummy texture.
 static constexpr quint32 shaderTextureCount = 8;
 static const quint32 texSlotsPerSet = qEnvironmentVariableIsSet("QSG_GPU_STRICT_TEXTURING")
         ? 1 : shaderTextureCount;
 
-// kindTex bits 13..22 address a texture, bits 23 and up address a sampler.
 static constexpr int texturesPerPage = 1024;
-// Two filters and three wrap modes in each direction (see samplerFor()).
 static constexpr int samplerCapacity = 18;
 static constexpr int sceneStorageBufferCount = 6;
-static constexpr int quadVertexStorageBlocks = 4;   // prim, state, order, root
-static constexpr int quadFragmentStorageBlocks = 4; // prim, state, clip, gradient
+static constexpr int quadVertexStorageBlocks = 4;
+static constexpr int quadFragmentStorageBlocks = 4;
 static constexpr int quadCombinedStorageBlocks = quadVertexStorageBlocks + quadFragmentStorageBlocks;
 using Binding = QRhiShaderResourceBinding;
 
 namespace {
-// Highest fixed storage buffer binding in each of the three shader layouts.
 constexpr int gradientBufferBinding = 8;
 constexpr int cullChunkBufferBinding = 9;
 constexpr int tileEntryBufferBinding = 12;
@@ -71,12 +67,17 @@ constexpr int PrimTextureBinding = 10;
 constexpr int StateTextureBinding = 11;
 constexpr int RootTextureBinding = 12;
 
+template <typename... T>
+void deleteAndNull(T *&...objects)
+{
+    ((delete objects, objects = nullptr), ...);
+}
+
 enum class GlesShader {
     Vertex, BasicVertex, Clip, NoClip, SingleClip, SingleNoClip, Compact, CompactAlpha, CompactVertex
 };
 
 #if defined(Q_OS_ANDROID)
-// Packed GLSL ES 3.1 programs and reflection; the GL driver still links them at runtime.
 constexpr char glesVertexPack[] =
     "AAAT4XicrVjrb9s2EGcfGwZ3GIpuCPaRwIBBSjzPsuXGRdCi2IpixbAtaJt8NRSZTtjIkqaH43jt5/3Z292RomhZtdOHACUS"
     "dY/f/e7II80Y6zB13YJ7j2VMsJAl8H/KXrAY/gq2hC8PUOQ/fbGW60u4v2ILNmEl/GXsNtx3tinskXAOHmbsmAXgMWBzeFeq"
@@ -328,53 +329,150 @@ bool texturePipelineDeferralRequested()
     return enabled;
 }
 
-bool desktopGlSimpleFillRequested(const QRhi *rhi)
+#if defined(Q_OS_ANDROID)
+constexpr char vulkanVertexBase64[] =
+    "AAAiXHjafVl7jNXVEZ4z5967LIsrCiK+FnlYoOBKqc9udDFQChUqIDWKqRYFBVEegiirAoqLjyYGwT7TRq2NElvbahuRpCihotVWSVNTbWNi9J9W"
+    "4R+t4KPVLd+Zb7jD3W03Ifc338yZ+WbO+c05v0PWkU0iSVqkn9yWpfwdJSpJRFqkVn6/NuOiGe0rVy1oP/2MCdC3ihlCd6S0lueKiFw/f/FSPPdP"
+    "IjOTyItJZE8SqapIq4oMUpGxKnKqikyTqmyycDKSv44lYgMDpsRODlgmNiFgFWKTAlYlNiVgNWLTAtZEbAZylorcT7tZRc6ymTGnSaU8428ox29u"
+    "yAX2D1APX3geTi4ujzhkW5EexqpwLIrgsUpBQiyXYyxN9Vh4Hn7Il8kjgm1OVk/4yr18Vcr8tYjIONoMTr3nCVjjPA1OvedpcKrP06iA+TyNCZjP"
+    "0/iA1cIcg9sxxCYxlyGhTkMa6jSkjzoNDXUayjppkEccyrEi7RxfpT+Xm0LO7X3Upj3UZlLAtGEdtofaTAtYpWEdnpYOX4cTQs4TGnKe0EfOE0PO"
+    "E5lzDnJch5Mb6jslxJrSUI8pvepRtxnaYBP5TA18ppJPLciRz0yuxS9SRk9pO8Q/l/7SSt0e6qrU7U0+Lsu+VPeBftTGPgMdepP7aKVOqRsUdIOo"
+    "83f0OPX3qFKeY21cjmvFsbhWgMW1gjgnqNVEghzf39Faf39H02dL8DmaPluYo2NKzOf+VOaDv0GiRT8c/YH5HyOVMi8n02aIZOlH+VipSLNIkSuU"
+    "Wylrmf9KybuZ+nH0dbxI6XXw3UZfiXrIw+jD5VGsn8tjubYGi8qXA35m8IM4Z5EzZPjrCDLsO4Ps6z0F++VFu77T5TUi8vIH0993ucvkFeOlqeR4"
+    "C23WUNcVfN+JnHt6ejz2vcy7TfqXfae54V+t4d9JkstetKmMsX3o/uKjIltY780lR5MfIAb99/i8iXPyV7H1rPTr+04b95wejkvsV8A6XCbWxj2k"
+    "RttKMt6ZtpCrxKCvpXpekJvZH9vIGXJ/YtC3Mo7xai77QF+16UcMeWBfGJyMG/o+ZPg6lr6GkBvkoalen+P5bGObSv8dSN+Nc4A+3M4Y6LOnMcaX"
+    "6GMCY0CeGGKcwWeMhZ/JjNHG/jqZfr5Kuyn0A3lq8DOdzwND3Wamw9f9PNq4/K1kPcjl+an+fkFeiNoHeRXndbxUyzpZl+zd6QjvxndLT9956N34"
+    "QRJZdvSGr7j8Y+v5k8D5Be4freT8As+FOfh7yew7Xb+HevSUrMY3+1pTewbeQbmqdf0RfK4x3hE8e7q/o9R0XtOjqTuK/o7mOTWX+bG+PpD8y3ph"
+    "Hz2O9pBPIHaiVOQL5DupjLe+630SOvgYQ/+j6WMMz8Wewzg+NzOHcTwz57IP5tL3zsEYPneUfp8Lx9m5PncLsvWx5aHWiw6+5revX9/hfWtxNiz+"
+    "A4frsuUU18qKXOe4ivrmoL8pH97ru7Lth2dKtdhW2HPh42PRojtfqqU/NLFnoC+fy/H9iJ/LvtnCPnEr9QOSYevhQ0SOSDYG+PlSK33kSPatTurd"
+    "90DqYIcecAL7Qid1sENPOJG62VK1XkMMf44NI5aIwf9wYhqwkcRywE4hViGGeo8mVg0xxhKriXFGTzmTfaaTvlFL9Ihrs+nOYi2xfpdkw2GDub2e"
+    "NpNog7hLicMGtVtGm3mhbsuz4W5zA22wNtxmZTYcPMHn6+xjndQ5pwuo8/n9hn83SrXIFybDsLcvI8dZyfDf02ZOHzYXJcNn8T2Ym2zcRfQNjpck"
+    "qz3OI49LtbxHlyXDka9jlxNDH32U2BXJbC8PdlfSbn6wuyqZ7ZXB7mraLQx21ySzhe4jybKY6+tTqRTdoiQFwzuD5zuY+zLmjXp47suT4Z77CuYN"
+    "/BPRQ37wu1+ais34bDWq0n5R4Hsj+a4it67ADbo1SWQtfeL5Qvq8Ldm7chLt8YP4XbRdmw6XuwKfMdnGw986+kfs7obYdx58HzZy/J301015Y+By"
+    "z//g4rbdIfbYbDHh7x76dz/3BT/KPjZA+hXdJr7/E1lP2MIXeG9p4L05ScEQe3Oqv/ffT/aea/HbVLAf0u8Y6rHX3k37HyXbi2FzH+f7J8niYw/e"
+    "QOzBZDj2A7d7OBkOH7cTeyRZHg+zls5xS6jPqdlsULNHmMvPuVYeTdYfcN5F3ltD3tA9lqRg8InnzVItfeAXyXrBEtZrH79p/i259LDpamPwO1tq"
+    "JfcL1MYxhPyWHGao6TrIYbbWOUA3Ez7ob2bwdyH9+fpwf7PUdB1cMz4Wv6gJbOaoxQW/WR6DfucGv5HnN9V0znNe4AndxSoFQ6yLg79LQt6R56Vq"
+    "OufpY+cFnpepxQX3SxnDe9DlannAZqtUrM+p4S5/Ww0D34WBL/D5KgVDzPmB71Uhf7wv2xhvgZrO+frYhYHv1YyHHBYwhnO5Rk0PLtcFLsAXqRSs"
+    "9MvA5dpQu8hliZrOufjY6wKX6xkP/JYwhnNZqqYHl5WBC/BlKgWDv2WBywpy0QYuN6jpnIuPXRm4rGI88LuBMZzLjWr60qsDF+CrVQoGf6sDl5vJ"
+    "JTdwWaOmW+69m2O7ApdbGA/81jAGYq8NsWFzq0rBMB7P8LeP8lrK6yivo3+ce87O9m0Nm9+oyNPUYf87I9uZArqrcl2H/b09Wy+Cbg11B6Qi2+hD"
+    "mNN6xsSv97E71MZ7H7sr5ALdBpWCYRye13M/7lbjhD35SfraSOxexvNxd4U8wB024NBN/17fu9X4QLeROvAAfo9KyQf+8IzzFr73v6N2B9DJOuCs"
+    "hvP6jdl0fi5EfVcT9/PczbS5KZznUL+bg80ttOkKNrdmw72GD6phZ7GGPw01hO4hlYKB+0Ocf88FuO+5P1NbA2fnem923WNq/FcH3QDqtmp934SP"
+    "x4LPx4NPf/9c90TwWd/jTfdL+jyFPp7Q+t79K7WYEs7xv9Y6D8eeVPMT7Z7Suu9ZXPdY6/AJHxjzFGv0NGv0dMM7s03re/SUbN+BWGPYrx8K6+mc"
+    "bN+O0HVwHjA/28P8wAbv5nb63h7y/J3a+Szy30Es8n9WzXYHe9nycmdl3zLPsd88G+Zkpxr+nNbn0r99doU9xLHdoZc7jxfVbCO3PxCLdi+pjY92"
+    "LxOzHOw89Ec1n/Dh2J/Uxr9MDPdpr6jZQnc/7fao4ai/n6/+rIbvDHn/5f+s79f7WKe+Ft8I6xs+YOtn0b+p3wlZTOjfKPpa4fsP6keQu58T31Mb"
+    "uzPksVfN/r2Gnr2vrKnmYjM5W57o61h7WIt7uX58X9qW7FuirLVwLgT+TJKCwe8z4by9o49zu3N9NlncHTwPA9uVDL+P51f3uT2cX+dmOx+D/y7G"
+    "hq2fS7cG2yuY1xbGin7m0A90c6lDbrsbzvrPH9S/Rt/Ph3P6K+T5Ujinv5osJnTnSS73ZK/yGXdir5Drbvp7LdTq9WT3EMNS73X096Br/G55k+9Q"
+    "O33AFrl5/DdDjLf4fTI2xHBubzVw2816vNNQj7dhR5u3w7fPP1PvvvJu6t1X3ktm+27q3Vf28hsCNo7t47fF3hDrX6xzjPUhsRhrfzLbD8MdqPs9"
+    "wFj7Q6yPGOsAv6mAfZyMw0eszzvM/ZPA5/M++PT0wQeTB9uePnJPanxE65iq8Ul6eOx3Uv18dWU2jpgL2EdezWr6HHj1Jxa5thAzrrVyNztAzRY6"
+    "+ME6qRI/j//nhvMZeijuXo9Vu48ZyPU+iJjfaZ3Ie9bOcKd1khru+Q5Tw8DFuY1Uw0G5m9gotTs26OZIrYwdnQ0fxrtcxMW963jezXZyrUOGrd8j"
+    "va9213d8mQ+7g/lADd9Fmw9pg//b8nH71fA47oAa7uM+5rhRYdwnangc96ka7uP+w3Fjw7jP1PA47nM13NdXjxp38IBP6Lt9fWXTL+YdArDT1fCl"
+    "7Be4owb2mSQ5++Bq+C9cdO1a";
+constexpr char vulkanFragmentBase64[] =
+    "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";
+
+QByteArray decodeVulkanSpirv(const char *base64, QByteArrayView sha)
 {
-#ifdef Q_OS_WIN
-    static const bool enabled = qEnvironmentVariableIntValue("QSG_GPU_GL_SIMPLE_FILL") == 1
-            && texturePipelineDeferralRequested();
-    return enabled && rhi->backend() == QRhi::OpenGLES2;
-#else
-    Q_UNUSED(rhi);
-    return false;
-#endif
+    const QByteArray spirv = qUncompress(QByteArray::fromBase64(base64));
+    return QCryptographicHash::hash(spirv, QCryptographicHash::Sha256).toHex() == sha
+            ? spirv : QByteArray();
 }
 
-QShader loadDesktopGlSimpleFillShader()
+QShader withOptimizedVulkanSpirv(QShader shader, bool vertex)
 {
-#ifdef Q_OS_WIN
-    constexpr char pack[] =
-    "AAAM6niclVdbb9s2FGa6DeuEISi6Ys8cNgxS5zi6WBfPS7e1wIC+BUXfhsKQLToVIku2RHlSBv+l/Yn9sO0cUhf6liYElIjk"
-    "953znQuphBCiEUI+b56nZEOmpISfhDyB57P/mkGOjHMBnpOMJPDkjQlyH+WFoNySmKQkItdAiskS1r9B8n3EbwWxANICaCEQ"
-    "QyAWjcwv7qOewfMcaEi5IW8eI1c1cd7JfQ0JWoiV1d4KafSovKegOSQcHkJ+39vbGV8KcE4YpJS36mA8O6boa1GkdzvgZ6fA"
-    "2k6RnsNDFfs74wXklAu9jLwVRWKkakg/nCKddxV9r8D1U/An5K6Jf3AKogk7XNRMQsxTwf1GjuTygeNMPmf/9Etf/fv9huVF"
-    "nKV05JiaVvC8nHN6ncdL7W+Nwtiw+YjmbM4n/bTcvOsWyjjldJ4lWa7MCx5y9jaNWKUs3sZp9L5dWSRZyOmdYpRVPA8n2nai"
-    "aUlYZyXXZ0CI0xt6Re0BmIxAoQFSwihLk5rOysWC5ULq63LRqMUZjUIe/vkBTNGV3OxNJtk85BjtFXUMGqfo2qababmZHIGA"
-    "O1iR8hZ5ePNGhnkUKG2NwNb8FGpkQNgQNUDLxi/mBDUfg7s9vEEX0eI6zMNlAQFtsjiiyzBOdaOvlE2jCpjRH1GlY1DGRNmp"
-    "5U6t7nRRwV6nHDfiBdX1Xt+woj9S23VLg353Rb3SECDpF0fOeJmnkrpV+iaM4hhMN3UYisooVusPQ7WXhM6VkIIF6ftk6jm9"
-    "rBWI+YWaQ3NfRIsdT7olia9V/C4HBzDAp9A6rHrutntjScEewL07xgXpAOhEyY3O4IH4wHms+MDpBNSPFa9w/7pHfCtqq5Qk"
-    "F1E5apUixmExnBW6HlVQpJfQc8PaoBcU57WcV4balCtsV3zTkXwJDV3pCUtv+EddrgJvIM0YAzoejuXwR75rj2zf9AM/cFzL"
-    "tix35AcuuzB9wJ20VQ0aCQ+1pWpdg1Qdo1thSMppNOhPMoZchfNs1ca2hmRcQqzoHyY10HNDrtQd2Ry6Kr2II9bz6wYt+JXC"
-    "r47wZ1mW0KnlW1hc+gq7Z3dj3B8mhO2fI0QAFQIQzYe/q090b0NBayqycRj4Ow7Hhw4DH9gYsvAoXj7tUpD6cLZ98tIsX4bJ"
-    "Tm/GBVdFBP7x26NgN0uW8gIsz5NwudLnLE70HHoX8ms77jjwx6blBb5n26ZvOpbtQjM5Q3NArQBO6WTP3rTgDPvAGrrQYWPP"
-    "hgYbe9B1DRmq2Lrcp952GmCe5TrcnSm2woCuseyX0jZ4N9F7J/wCfB3qWMLXAtr3FroFGwXiEeweJlPWdtw8K3SggPECvjD4"
-    "pljEXOK3JOP6etAQxSnHNCETPLQOWt7JMs5Ewab2yAWTs+64vIIga+OUPIQD6Fc5szB+vCJh6ef2MGBBxNJAGIe+OkDXh+j6"
-    "MEy8RtZoZi3vsvzwLgzDBocpwRuiyckATqhy1cBN48Al41qe47quNXJtz/F8KwjgqvEOPsgv2+pjNvEKRTmX4KutuCzzVhP/"
-    "0eBfAurfev8DQdfS6Q==";
-    static const QShader shader = QShader::fromSerialized(QByteArray::fromBase64(pack));
+    const QShaderKey key(QShader::SpirvShader, QShaderVersion(100), QShader::StandardShader);
+    QShaderCode code = shader.shader(key);
+    const QByteArray sha = QCryptographicHash::hash(code.shader(), QCryptographicHash::Sha256).toHex();
+    QByteArray spirv;
+    if (vertex && sha == "e4f421f2dec85ea11cf1045af6ac28674013858e2ca9ab8dcf22ce8450636116") {
+        static const QByteArray decoded = decodeVulkanSpirv(vulkanVertexBase64,
+            "f3773c9ed7707d186ed4df23fe57e23ba265fd4c6747541a88ed1872a5295e0c");
+        spirv = decoded;
+    } else if (!vertex && sha == "ab8b3626258e6956c5d118bc7ef37c515c9978a5648b1291696bbe3d84d77f69") {
+        static const QByteArray decoded = decodeVulkanSpirv(vulkanFragmentBase64,
+            "8e23488506b3ac8dbc5f920e1e2195c17ebc713ddb8b22abd0274aabf49d0a74");
+        spirv = decoded;
+    }
+    if (spirv.isEmpty())
+        return shader;
+    code.setShader(spirv);
+    shader.setShader(key, code);
     return shader;
-#else
-    return {};
+}
 #endif
-}
-
-bool supportsDesktopGlSimpleFill(const PrimRecord &prim)
-{
-    const auto kind = MaterialKind(prim.kindTex & 0xffu);
-    return kind == MaterialKind::FlatColor
-            || (kind == MaterialKind::RoundedRect && prim.extra[0] == 0.0f
-                && std::bit_cast<quint32>(prim.extra[3]) == 0u);
-}
 
 bool supportsCompactGlesMaterial(quint32 kindTex)
 {
@@ -421,7 +519,6 @@ struct GlesVertexRecords {
     }
 };
 
-// Resources are created and released on the renderer's RHI thread.
 thread_local std::unordered_map<const Renderer *, GlesVertexRecords> glesRecords;
 
 struct DeferredQuadPipelines {
@@ -429,7 +526,6 @@ struct DeferredQuadPipelines {
     unsigned required = 0;
     unsigned subpixelRequired = 0;
     bool eligible = false;
-    bool simpleGlFill = false;
     bool failed = false;
     bool active = false;
     bool resolved = false;
@@ -450,8 +546,18 @@ bool canDeferQuadPipelines(const QRhi *rhi)
     }
 }
 
-// Match ensureBuiltinMaterialPipelines' recipes and keys so both paths can
-// reuse the context's native pipelines. Do not prime its shader-load sentinel.
+void setPipelineShaders(QRhiGraphicsPipeline *ps, const QShader &vertex, const QShader &fragment)
+{
+    ps->setShaderStages({{QRhiShaderStage::Vertex, vertex}, {QRhiShaderStage::Fragment, fragment}});
+}
+
+void setPipelineTarget(QRhiGraphicsPipeline *ps, QRhiShaderResourceBindings *srb, const QSGRenderTarget &target)
+{
+    ps->setShaderResourceBindings(srb);
+    ps->setRenderPassDescriptor(target.rpDesc);
+    ps->setSampleCount(target.rt->sampleCount());
+}
+
 struct DeferredPipelineBuilder {
     QRhi *rhi;
     SharedState *shared;
@@ -465,22 +571,28 @@ struct DeferredPipelineBuilder {
 
     QShader shader(QLatin1StringView name, QLatin1StringView suffix) const
     {
-        return QSGMaterialShaderPrivate::loadShader(
+        QShader result = QSGMaterialShaderPrivate::loadShader(
             QLatin1StringView(":/qt-project.org/scenegraph/shaders_ng/gpu/") + name
             + (shared->bindlessLayout ? QLatin1StringView("_bindless") : QLatin1StringView()) + suffix);
+#if defined(Q_OS_ANDROID)
+        const bool vertex = suffix == QLatin1StringView(".vert.qsb");
+        if (rhi->backend() == QRhi::Vulkan && !shared->bindlessLayout && texturePipelineDeferralRequested()
+                && name == QLatin1StringView("uberquad")
+                && (vertex || suffix == QLatin1StringView("_noclip.frag.qsb")))
+            result = withOptimizedVulkanSpirv(result, vertex);
+#endif
+        return result;
     }
+
+    static constexpr QLatin1StringView uberquadFragmentSuffixes[2][2][2] = {
+        {{QLatin1StringView("_a.frag.qsb"), QLatin1StringView(".frag.qsb")},
+         {QLatin1StringView("_noclip_a.frag.qsb"), QLatin1StringView("_noclip.frag.qsb")}},
+        {{QLatin1StringView("_subpixel_a.frag.qsb"), QLatin1StringView("_subpixel.frag.qsb")},
+         {QLatin1StringView("_subpixel_noclip_a.frag.qsb"), QLatin1StringView("_subpixel_noclip.frag.qsb")}}};
 
     QShader quadFragment(bool noClip, bool subpixel) const
     {
-        const QLatin1StringView name("uberquad");
-        if (subpixel) {
-            return shader(name, noClip
-                ? (red ? QLatin1StringView("_subpixel_noclip.frag.qsb") : QLatin1StringView("_subpixel_noclip_a.frag.qsb"))
-                : (red ? QLatin1StringView("_subpixel.frag.qsb") : QLatin1StringView("_subpixel_a.frag.qsb")));
-        }
-        return shader(name, noClip
-            ? (red ? QLatin1StringView("_noclip.frag.qsb") : QLatin1StringView("_noclip_a.frag.qsb"))
-            : (red ? QLatin1StringView(".frag.qsb") : QLatin1StringView("_a.frag.qsb")));
+        return shader(QLatin1StringView("uberquad"), uberquadFragmentSuffixes[subpixel][noClip][red]);
     }
 
     QRhiGraphicsPipeline *create(const QShader &vertex, const QShader &fragment,
@@ -502,40 +614,30 @@ struct DeferredPipelineBuilder {
         pipeline->setDepthOp(QRhiGraphicsPipeline::Less);
         pipeline->setTargetBlends({blend});
         pipeline->setVertexInputLayout(layout);
-        pipeline->setShaderStages({{QRhiShaderStage::Vertex, vertex},
-                                   {QRhiShaderStage::Fragment, fragment}});
-        pipeline->setShaderResourceBindings(srb);
-        pipeline->setRenderPassDescriptor(target.rpDesc);
-        pipeline->setSampleCount(target.rt->sampleCount());
+        setPipelineShaders(pipeline.get(), vertex, fragment);
+        setPipelineTarget(pipeline.get(), srb, target);
         return pipeline->create() ? pipeline.release() : nullptr;
     }
 
-    QRhiGraphicsPipeline *quad(bool opaque, bool noClip, bool subpixel = false, bool simpleFill = false) const
+    QRhiGraphicsPipeline *quad(bool opaque, bool noClip, bool subpixel = false) const
     {
-        simpleFill = simpleFill && noClip && !subpixel;
-        // Bit 23 is free for the single-sample passes that can use the alternate shader.
         const quint64 key = passKey | (opaque ? 1u : 0u) | (noClip ? 0x80u : 0u)
-                | (subpixel ? 2u : 0u) | (simpleFill ? 0x800000u : 0u);
+                | (subpixel ? 2u : 0u);
         const auto found = shared->quadPipelines.constFind(key);
-        if (found != shared->quadPipelines.constEnd()) {
-            if (simpleFill && !found.value())
-                return quad(opaque, noClip);
+        if (found != shared->quadPipelines.constEnd())
             return found.value();
-        }
 
         const auto vertex = shader(QLatin1StringView("uberquad"), subpixel
                 ? (vertexClipping ? QLatin1StringView("_subpixel.vert.qsb") : QLatin1StringView("_subpixel_fragclip.vert.qsb"))
                 : (vertexClipping ? QLatin1StringView(".vert.qsb") : QLatin1StringView("_fragclip.vert.qsb")));
-        const auto fragment = simpleFill ? loadDesktopGlSimpleFillShader() : quadFragment(noClip, subpixel);
+        const auto fragment = quadFragment(noClip, subpixel);
         auto *pipeline = create(vertex, fragment, {},
                                 QRhiGraphicsPipeline::TriangleStrip, opaque, subpixel);
-        if (pipeline || subpixel || simpleFill)
+        if (pipeline || subpixel)
             shared->quadPipelines.insert(key, pipeline);
         if (pipeline)
-            qCDebug(lcGpuRenderer, "created quad pipeline on demand (opaque=%d noclip=%d subpixel=%d solid-fill=%d)",
-                    opaque, noClip, subpixel, simpleFill);
-        else if (simpleFill)
-            return quad(opaque, noClip);
+            qCDebug(lcGpuRenderer, "created quad pipeline on demand (opaque=%d noclip=%d subpixel=%d)",
+                    opaque, noClip, subpixel);
         else if (subpixel)
             qCWarning(lcGpuRenderer, "Failed to create subpixel text pipeline; using grayscale AA");
         return pipeline;
@@ -614,8 +716,6 @@ struct DeferredPipelineBuilder {
 bool usesGlesRecords(const QRhi *rhi)
 {
 #if defined(Q_OS_ANDROID)
-    // The factory handles QSG_RENDERER. Select the GLES layout only when the
-    // original vertex path is not supported by this device.
     return rhi->backend() == QRhi::OpenGLES2
             && (rhi->resourceLimit(QRhi::MaxVertexStorageBuffers) < quadVertexStorageBlocks
                 || rhi->resourceLimit(QRhi::MaxCombinedStorageBuffers) < quadCombinedStorageBlocks
@@ -759,7 +859,7 @@ void uploadRecordChanges(QRhiResourceUpdateBatch *rub, QRhiTexture *texture, QRh
         rub->uploadTexture(texture, description);
     }
 }
-} // namespace
+}
 
 struct GraphicsTable {
     explicit GraphicsTable(int scenes) : sceneSlots(scenes) {}
@@ -770,8 +870,6 @@ struct GraphicsTable {
     qsizetype uploadedSamplers = 0;
 };
 
-// Each scene occupies one uniform slot and six consecutive storage slots.
-// The first table also provides the layout for the shared graphics pipelines.
 static GraphicsTable *createGraphicsTable(SharedState *shared)
 {
     auto table = std::make_unique<GraphicsTable>(shared->scenesPerTable);
@@ -790,8 +888,6 @@ static GraphicsTable *createGraphicsTable(SharedState *shared)
     return table.release();
 }
 
-// Shared pipelines need a layout that outlives every individual layer. Probe
-// the complete layout because the per-type QRhi limits are independent.
 static void initBindlessLayout(SharedState *shared)
 {
     static const bool requested = qgetenv("QSG_GPU_BINDLESS") != "0";
@@ -814,8 +910,6 @@ static void initBindlessLayout(SharedState *shared)
              || rhi->resourceLimit(QRhi::MaxBindlessStorageBuffers) < sceneStorageBufferCount)
         shared->bindlessDisabledReason = "limits too low";
     else {
-        // Bound the descriptor allocation on devices with a shared heap.
-        // Each scene reserves a uniform descriptor and six storage descriptors.
         const int storageScenes = rhi->resourceLimit(QRhi::MaxBindlessStorageBuffers) / sceneStorageBufferCount;
         shared->scenesPerTable = std::min({ 256, rhi->resourceLimit(QRhi::MaxBindlessUniformBuffers),
                                             storageScenes });
@@ -833,17 +927,12 @@ bool Renderer::isSupported(QRhi *rhi, QSGRendererInterface::RenderMode renderMod
     if (!rhi)
         return false;
 
-    // 2D-in-3D (Quick 3D embedding) and multiview rendering stay on the batch
-    // renderer; the experiment only targets plain 2D window content.
     if (renderMode != QSGRendererInterface::RenderMode2D)
         return false;
 
-    // Compute is QRhi's documented gate for StorageBuffer usage. Instancing
-    // is the foundation of the draw submission model.
     if (!rhi->isFeatureSupported(QRhi::Compute) || !rhi->isFeatureSupported(QRhi::Instancing))
         return false;
 
-    // Quad draws pass their starting index in the order buffer to the vertex shader.
     const bool gles = usesGlesRecords(rhi);
     if (!gles && (!rhi->isFeatureSupported(QRhi::PushConstants)
             || rhi->resourceLimit(QRhi::MaxPushConstantsSize) < int(sizeof(quint32))))
@@ -854,7 +943,6 @@ bool Renderer::isSupported(QRhi *rhi, QSGRendererInterface::RenderMode renderMod
                  || rhi->resourceLimit(QRhi::TextureSizeMax) < 5 * RecordsPerRow))
         return false;
 
-    // The combined limit counts prim and state once per stage.
     if ((!gles && rhi->resourceLimit(QRhi::MaxVertexStorageBuffers) < quadVertexStorageBlocks)
             || rhi->resourceLimit(QRhi::MaxFragmentStorageBuffers) < quadFragmentStorageBlocks
             || rhi->resourceLimit(QRhi::MaxCombinedStorageBuffers)
@@ -865,9 +953,6 @@ bool Renderer::isSupported(QRhi *rhi, QSGRendererInterface::RenderMode renderMod
     return true;
 }
 
-// One SharedState per render context; layer renderers share their window
-// renderer's instance. Each render thread works on its own context, so the
-// mutex only guards the map itself.
 static QHash<QSGDefaultRenderContext *, SharedState *> g_sharedStates;
 static QMutex g_sharedStatesMutex;
 
@@ -878,8 +963,6 @@ SharedState *acquireSharedState(QSGDefaultRenderContext *ctx, QRhi *rhi)
     if (!s)
         s = new SharedState;
     if (s->rhi != rhi) {
-        // The context was reinitialized with a new QRhi (or this is the
-        // first renderer); any old objects belong to a dead device.
         s->destroyGpuObjects();
         s->rhi = rhi;
         s->infoLogged = false;
@@ -901,37 +984,24 @@ void releaseSharedState(QSGDefaultRenderContext *ctx, SharedState *s)
 
 void SharedState::destroyGpuObjects()
 {
-    for (QRhiGraphicsPipeline *p : std::as_const(quadPipelines))
-        delete p;
+    qDeleteAll(quadPipelines);
     quadPipelines.clear();
-    for (QRhiGraphicsPipeline *p : std::as_const(arenaPipelines))
-        delete p;
+    qDeleteAll(arenaPipelines);
     arenaPipelines.clear();
-    delete bindlessCullPipeline;
-    bindlessCullPipeline = nullptr;
-    delete cullTable;
-    cullTable = nullptr;
+    deleteAndNull(bindlessCullPipeline, cullTable);
     cullTableOwner = nullptr;
     bindlessCullAttempted = false;
-    delete layerAtlas;
-    layerAtlas = nullptr;
+    deleteAndNull(layerAtlas);
     qDeleteAll(graphicsTables);
     graphicsTables.clear();
     bindlessSamplers.clear();
     bindlessLayout = nullptr;
     vs = fs = fsNoClip = {};
     subpixelVs = subpixelFs = subpixelFsNoClip = {};
-    delete cullFlagsPipeline;
-    cullFlagsPipeline = nullptr;
-    delete cullScanPipeline;
-    cullScanPipeline = nullptr;
-    delete cullScatterPipeline;
-    cullScatterPipeline = nullptr;
-    for (QRhiSampler *smp : std::as_const(samplers))
-        delete smp;
+    deleteAndNull(cullFlagsPipeline, cullScanPipeline, cullScatterPipeline);
+    qDeleteAll(samplers);
     samplers.clear();
-    delete dummyTexture;
-    dummyTexture = nullptr;
+    deleteAndNull(dummyTexture);
     dummyTextureUploaded = false;
     ++generation;
 }
@@ -940,36 +1010,21 @@ Renderer::Renderer(QSGDefaultRenderContext *ctx, QSGRendererInterface::RenderMod
     : QSGRenderer(ctx)
     , m_context(ctx)
 {
-    // Only RenderMode2D reaches this renderer; see isSupported().
     Q_UNUSED(renderMode);
     m_rhi = m_context->rhi();
-    // Disjoint generation ranges per renderer, so that a cached generation
-    // never matches a later renderer allocated at the same address.
     static std::atomic<quint32> generationSeed{ 0 };
     m_contentGeneration = quint64(generationSeed.fetch_add(1, std::memory_order_relaxed) + 1) << 32;
     Q_ASSERT(m_rhi);
     const bool gles = usesGlesRecords(m_rhi);
     m_subpixelTextSupported = !gles && m_context->supportsSubpixelTextQuads();
     m_shared = acquireSharedState(ctx, m_rhi);
-    // Fixed vertex clipping reads the clip block in both stages.
     m_vertexClipping = m_shared->bindlessLayout
             || (m_rhi->resourceLimit(QRhi::MaxVertexStorageBuffers) > quadVertexStorageBlocks
                 && m_rhi->resourceLimit(QRhi::MaxCombinedStorageBuffers) > quadCombinedStorageBlocks);
     m_sharedGeneration = m_shared->generation;
 
-    // The arena path passes the record index through firstInstance, read
-    // back through a per-instance attribute over an identity buffer (instance
-    // rate fetches honor the base instance everywhere, gl_InstanceIndex does
-    // not on D3D and GL). Without base instances the nodes take the slow path.
     m_arenaSupported = !gles && arenaRequested() && m_rhi->isFeatureSupported(QRhi::BaseInstance);
 
-    // GPU culling compacts quad runs to the visible prims via a compute
-    // pass and indirect draws with firstInstance = 0. Compute is already
-    // a hard requirement.
-    // Below a quad-prim threshold the pass costs more CPU than it saves;
-    // QSG_GPU_CULL=0 disables it entirely. QSG_GPU_CULL_THRESHOLD sets the
-    // minimum quad count; 0 removes the size restriction.
-    // Not latched: in-process A/B harnesses switch it between jobs.
     const int storageBufferBindings = m_rhi->resourceLimit(QRhi::MaxStorageBufferBindings);
     m_cullEnabled = !gles && qgetenv("QSG_GPU_CULL") != "0"
             && m_rhi->isFeatureSupported(QRhi::DrawIndirect)
@@ -977,15 +1032,11 @@ Renderer::Renderer(QSGDefaultRenderContext *ctx, QSGRendererInterface::RenderMod
     bool thresholdOk = false;
     const quint32 threshold = qgetenv("QSG_GPU_CULL_THRESHOLD").toUInt(&thresholdOk);
     m_cullThreshold = thresholdOk ? threshold : 4096;
-    // Arena draws can use a non-zero firstInstance. Fall back to direct
-    // draws when this is unsupported in indirect commands.
     m_arenaMdiEnabled = qgetenv("QSG_GPU_MDI") != "0"
             && m_rhi->isFeatureSupported(QRhi::DrawIndirect)
             && m_rhi->isFeatureSupported(QRhi::BaseInstanceIndirect);
     m_arenaIcbEnabled = m_arenaMdiEnabled && qgetenv("QSG_GPU_MDI_ICB") != "0";
     m_curveUnified = qgetenv("QSG_GPU_CURVE_UNIFIED") != "0";
-    // 1 = window swapchain only; 2 = also texture render targets (layers,
-    // item grabs), for verification through grabToImage.
     const QByteArray tiledEnv = qgetenv("QSG_GPU_TILED");
     m_tiledEnabled = (tiledEnv == "1" || tiledEnv == "2")
             && m_rhi->resourceLimit(QRhi::MaxFragmentStorageBuffers) >= 6
@@ -1100,11 +1151,6 @@ static QSGGeometryNode *soleGeometryLeaf(QSGNode *node)
     return nullptr;
 }
 
-// Promotes the given node to a root when the subtree is heavy enough that
-// per-node state patches would be slower than one root-matrix patch. The
-// renderable count is maintained by the nodes themselves (the same count the
-// batch renderer bases its batch roots on), so this is O(1) and can run on
-// every matrix change.
 void Renderer::maybePromoteToRoot(QSGNode *node)
 {
     if (subtreeRenderableCount(node) < rootPromotionThreshold
@@ -1113,8 +1159,6 @@ void Renderer::maybePromoteToRoot(QSGNode *node)
     }
 
     m_promotedRoots.insert(node);
-    // The structural walk re-anchors the subtree's states to the new
-    // root slot; geometry/material dirt stays for it to reclassify.
     m_needsStructuralUpdate = true;
     m_dirtyStateRoots.clear();
     qCDebug(lcGpuRenderer, "promoted transform node %p to a root", node);
@@ -1122,17 +1166,10 @@ void Renderer::maybePromoteToRoot(QSGNode *node)
 
 void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
 {
-    // Keeps the preprocess set and sceneGraphChanged() emission working.
     QSGRenderer::nodeChanged(node, state);
 
     if ((state & QSGNode::DirtyForceUpdate) && node != rootNode()
             && node->type() == QSGNode::RootNodeType) {
-        // Layers mark their root like this around rendering the subtree with
-        // their own renderer, for renderers that keep state in the nodes. This
-        // one derives its records from the tree and prepares render nodes
-        // every frame, and changes inside the subtree arrive as notifications
-        // of their own. A full rebuild here would happen on every frame in
-        // which any layer updates.
         state.setFlag(QSGNode::DirtyForceUpdate, false);
         if (!state)
             return;
@@ -1150,20 +1187,11 @@ void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
         return;
     }
 
-    // Add/remove/blocked changes are handled by the reuse-aware structural
-    // walk: unchanged nodes keep their record spans, everything else is
-    // re-derived from the live tree next frame. Geometry/material dirt must
-    // survive until then (the walk consults it to decide span reuse); state
-    // dirt need not, since the walk re-compares every state record anyway.
     if (state & (QSGNode::DirtyNodeAdded | QSGNode::DirtyNodeRemoved
                  | QSGNode::DirtySubtreeBlocked)) {
         m_needsStructuralUpdate = true;
         m_dirtyStateRoots.clear();
         if (state & QSGNode::DirtyNodeRemoved) {
-            // Only the subtree root is notified and node pointers may be
-            // reused by new allocations before the next frame, so every
-            // pointer-keyed map entry below it must go now, while the
-            // subtree is still intact.
             nodeWasRemoved(node);
         }
         return;
@@ -1190,8 +1218,6 @@ void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
             if (it != m_nodeToSlow.constEnd())
                 m_slowElems[it.value()].needsPrepare = true;
         } else {
-            // e.g. a clip node's geometry changed; the walk re-pushes and
-            // re-resolves every clip.
             m_needsStructuralUpdate = true;
             m_dirtyStateRoots.clear();
         }
@@ -1217,7 +1243,7 @@ void Renderer::nodeWasRemoved(QSGNode *node)
         m_promotedRoots.remove(node);
         const auto it = m_nodeToRootSlot.constFind(node);
         if (it != m_nodeToRootSlot.constEnd()) {
-            m_roots[it.value()].node = nullptr; // slot leaks until a rebuild
+            m_roots[it.value()].node = nullptr;
             m_nodeToRootSlot.erase(it);
         }
         break;
@@ -1239,8 +1265,6 @@ void Renderer::destroyGpuResources()
 {
     if (m_shared->cullTableOwner == this)
         m_shared->cullTableOwner = nullptr;
-    // Pipelines, samplers, the dummy texture and shaders are owned by the
-    // shared state; only drop this renderer's references here.
     m_opaquePipeline = nullptr;
     m_alphaPipeline = nullptr;
     for (TextureSet &set : m_textureSets)
@@ -1252,107 +1276,42 @@ void Renderer::destroyGpuResources()
     if (canDeferQuadPipelines(m_rhi))
         deferredQuadPipelines.erase(this);
     m_textureSetSrbsDirty = true;
-    delete m_primBuf;
-    m_primBuf = nullptr;
-    delete m_stateBuf;
-    m_stateBuf = nullptr;
-    delete m_orderBuf;
-    m_orderBuf = nullptr;
-    delete m_gradientBuf;
-    m_gradientBuf = nullptr;
-    delete m_clipBuf;
-    m_clipBuf = nullptr;
-    delete m_rootBuf;
-    m_rootBuf = nullptr;
-    delete m_viewUbuf;
-    m_viewUbuf = nullptr;
+    deleteAndNull(m_primBuf, m_stateBuf, m_orderBuf, m_gradientBuf, m_clipBuf, m_rootBuf,
+                  m_viewUbuf);
     m_viewDataCacheValid = false;
-    for (QRhiIndirectCommandBuffer *icb : m_arenaSpanIcbs)
-        delete icb;
+    qDeleteAll(m_arenaSpanIcbs);
     m_arenaSpanIcbs.clear();
-    delete m_tilePipeline;
-    m_tilePipeline = nullptr;
-    delete m_tileSrb;
-    m_tileSrb = nullptr;
+    deleteAndNull(m_tilePipeline, m_tileSrb);
     m_tileSrbDirty = false;
-    delete m_tileUbuf;
-    m_tileUbuf = nullptr;
-    delete m_tileHeaderBuf;
-    m_tileHeaderBuf = nullptr;
-    delete m_tileEntryBuf;
-    m_tileEntryBuf = nullptr;
-    delete m_tileInvBuf;
-    m_tileInvBuf = nullptr;
+    deleteAndNull(m_tileUbuf, m_tileHeaderBuf, m_tileEntryBuf, m_tileInvBuf);
     m_tiledThisFrame = false;
-    delete m_cullFlagsSrb;
-    m_cullFlagsSrb = nullptr;
-    delete m_cullScanSrb;
-    m_cullScanSrb = nullptr;
-    delete m_cullScatterSrb;
-    m_cullScatterSrb = nullptr;
-    delete m_culledOrderBuf;
-    m_culledOrderBuf = nullptr;
-    delete m_indirectBuf;
-    m_indirectBuf = nullptr;
-    delete m_cullRunBuf;
-    m_cullRunBuf = nullptr;
-    delete m_cullUbuf;
-    m_cullUbuf = nullptr;
-    delete m_cullScratchBuf;
-    m_cullScratchBuf = nullptr;
-    delete m_cullChunkBuf;
-    m_cullChunkBuf = nullptr;
-    delete m_arenaVbuf;
-    m_arenaVbuf = nullptr;
-    delete m_arenaInstanceBuf;
-    m_arenaInstanceBuf = nullptr;
-    delete m_arenaIndirectBuf;
-    m_arenaIndirectBuf = nullptr;
-    delete m_arenaIbuf;
-    m_arenaIbuf = nullptr;
-    delete m_slowVbuf;
-    m_slowVbuf = nullptr;
-    delete m_slowIbuf;
-    m_slowIbuf = nullptr;
-    delete m_slowUbuf;
-    m_slowUbuf = nullptr;
+    deleteAndNull(m_cullFlagsSrb, m_cullScanSrb, m_cullScatterSrb, m_culledOrderBuf,
+                  m_indirectBuf, m_cullRunBuf, m_cullUbuf, m_cullScratchBuf, m_cullChunkBuf,
+                  m_arenaVbuf, m_arenaInstanceBuf, m_arenaIndirectBuf, m_arenaIbuf,
+                  m_slowVbuf, m_slowIbuf, m_slowUbuf);
     for (SlowElement &e : m_slowElems) {
-        delete e.srb;
-        e.srb = nullptr;
+        deleteAndNull(e.srb);
         e.pipeline = nullptr;
         e.needsPrepare = true;
     }
-    for (QRhiGraphicsPipeline *p : std::as_const(m_slowPipelines))
-        delete p;
+    qDeleteAll(m_slowPipelines);
     m_slowPipelines.clear();
-    for (QRhiGraphicsPipeline *p : std::as_const(m_stencilPipelines))
-        delete p;
+    qDeleteAll(m_stencilPipelines);
     m_stencilPipelines.clear();
     m_stencilChains.clear();
-    delete m_stencilSrb;
-    m_stencilSrb = nullptr;
-    delete m_stencilVbuf;
-    m_stencilVbuf = nullptr;
-    delete m_stencilIbuf;
-    m_stencilIbuf = nullptr;
-    delete m_stencilUbuf;
-    m_stencilUbuf = nullptr;
+    deleteAndNull(m_stencilSrb, m_stencilVbuf, m_stencilIbuf, m_stencilUbuf);
     m_stencilSrbDirty = false;
-    for (QSGMaterialShader *s : std::as_const(m_slowShaders))
-        delete s;
+    qDeleteAll(m_slowShaders);
     m_slowShaders.clear();
-    for (QRhiSampler *s : std::as_const(m_slowSamplers))
-        delete s;
+    qDeleteAll(m_slowSamplers);
     m_slowSamplers.clear();
-    memset(m_arenaPipelines, 0, sizeof(m_arenaPipelines)); // shared-owned
+    memset(m_arenaPipelines, 0, sizeof(m_arenaPipelines));
     m_pipelineRpDesc = nullptr;
     m_pipelineSampleCount = 0;
     m_fullUploadPending = true;
 }
 
-// True when the matrix maps axis-aligned rectangles in the XY plane to
-// axis-aligned rectangles (allowing 90-degree rotations), with no projection.
-static bool mapsAabbToAabb(const float *m) // column-major
+static bool mapsAabbToAabb(const float *m)
 {
     const bool diagonal = m[4] == 0.0f && m[1] == 0.0f;
     const bool antiDiagonal = m[0] == 0.0f && m[5] == 0.0f;
@@ -1365,8 +1324,6 @@ static bool mapsAabbToAabb(const QMatrix4x4 &m)
     return mapsAabbToAabb(m.constData());
 }
 
-// The RoundedRect gradient reference in extra[3]: stop offset (in units of
-// four words) << 9 | stop count << 1 | vertical.
 static quint32 gradientRef(const PrimRecord &prim)
 {
     quint32 g;
@@ -1379,8 +1336,11 @@ static void setGradientRef(PrimRecord *prim, quint32 g)
     memcpy(&prim->extra[3], &g, sizeof(g));
 }
 
-// The scale-derived record parameters (see refreshScaleDependentPrims) use
-// the determinant, which translation and rotation leave unchanged.
+static constexpr quint32 arenaIndexBytes(QRhiCommandBuffer::IndexFormat format)
+{
+    return format == QRhiCommandBuffer::IndexUInt32 ? 4 : 2;
+}
+
 static bool sameScale(const QMatrix4x4 &a, const QMatrix4x4 &b)
 {
     const float da = float(qAbs(a.determinant()));
@@ -1388,26 +1348,36 @@ static bool sameScale(const QMatrix4x4 &a, const QMatrix4x4 &b)
     return da == db || qFuzzyCompare(da, db);
 }
 
-// Whether a state change from oldXform (column-major, as stored in
-// NodeStateRecord) to newLocal, under the same root, changes the scale
-// derived parameters of a span of the given kind (the first record's kind
-// decides, as in refreshScaleDependentPrims).
+static QMatrix4x4 xformMatrix(const float *xform)
+{
+    QMatrix4x4 m;
+    memcpy(m.data(), xform, 16 * sizeof(float));
+    return m;
+}
+
+static NodeStateRecord makeStateRecord(const QMatrix4x4 &local, float opacity,
+                                       quint32 clipIndex, quint32 rootIndex)
+{
+    NodeStateRecord state;
+    memcpy(state.xform, local.constData(), 16 * sizeof(float));
+    state.opacity = opacity;
+    state.clipIndex = clipIndex;
+    state.rootIndex = rootIndex;
+    state.flags = 0;
+    return state;
+}
+
 static bool stateChangeAffectsScale(quint32 kind, const float *oldXform,
                                     const QMatrix4x4 &newLocal)
 {
     if (!isScaleDependentKind(kind))
         return false;
-    QMatrix4x4 oldLocal;
-    memcpy(oldLocal.data(), oldXform, 16 * sizeof(float));
-    // det(root * local) = det(root) * det(local)
-    return !sameScale(oldLocal, newLocal);
+    return !sameScale(xformMatrix(oldXform), newLocal);
 }
 
 static bool ensureBufferCapacity(QRhi *rhi, QRhiBuffer *&buf, QRhiBuffer::Type type,
                                  QRhiBuffer::UsageFlags usage, quint32 neededSize, bool &changed);
 
-// ---- Slow path: conventional per-element rendering through the material's
-// ---- own QSGMaterialShader, for everything the fast paths do not classify.
 
 static bool slowVertexInputFormat(const QSGGeometry::Attribute &a,
                                   QRhiVertexInputAttribute::Format *format, quint32 *byteSize)
@@ -1446,7 +1416,7 @@ static bool slowTopology(unsigned int mode, QRhiGraphicsPipeline::Topology *out)
     case QSGGeometry::DrawLines: *out = QRhiGraphicsPipeline::Lines; return true;
     case QSGGeometry::DrawLineStrip: *out = QRhiGraphicsPipeline::LineStrip; return true;
     case QSGGeometry::DrawPoints: *out = QRhiGraphicsPipeline::Points; return true;
-    default: return false; // triangle fan and legacy modes stay unsupported
+    default: return false;
     }
 }
 
@@ -1481,23 +1451,18 @@ QSGMaterialShader *Renderer::slowShaderFor(QSGMaterial *material)
     return shader;
 }
 
-// Records a slow element for either a geometry node with an unclassified
-// material or a QSGRenderNode. Returns false when even the slow path cannot
-// draw it (unsupported topology or attribute types).
 bool Renderer::addSlowElement(QSGGeometryNode *gn, QSGRenderNode *rn, const BuildContext &ctx)
 {
     SlowElement e;
     e.node = gn;
     e.renderNode = rn;
-    // Axis-aligned chain entries clip via scissor; transformed rectangles and
-    // arbitrary clip shapes are stamped into the stencil buffer and tested.
     e.stencil = ctx.clipIndex != ClipNone && ctx.clipIndex != ClipUnsupported
             && m_clipChainHasNonAabb[ctx.clipIndex];
 
     if (gn) {
         const QSGGeometry *g = gn->geometry();
         if (g->vertexCount() == 0)
-            return true; // nothing to draw, but handled
+            return true;
         QRhiGraphicsPipeline::Topology topology;
         if (!slowTopology(g->drawingMode(), &topology))
             return false;
@@ -1539,12 +1504,7 @@ bool Renderer::addSlowElement(QSGGeometryNode *gn, QSGRenderNode *rn, const Buil
         }
     }
 
-    NodeStateRecord state;
-    memcpy(state.xform, ctx.local.constData(), 16 * sizeof(float));
-    state.opacity = ctx.opacity;
-    state.clipIndex = ctx.clipIndex;
-    state.rootIndex = ctx.rootSlot;
-    state.flags = 0;
+    const NodeStateRecord state = makeStateRecord(ctx.local, ctx.opacity, ctx.clipIndex, ctx.rootSlot);
     e.stateIndex = quint32(m_states.size());
     m_states.push_back(state);
 
@@ -1556,7 +1516,7 @@ bool Renderer::addSlowElement(QSGGeometryNode *gn, QSGRenderNode *rn, const Buil
     prim.kindTex = quint32(MaterialKind::Slow);
     m_prims.push_back(prim);
     m_primTex.push_back(TexRef());
-    m_primIsOpaque.push_back(0); // slow content always draws in the alpha pass
+    m_primIsOpaque.push_back(0);
     m_primIsCore.push_back(0);
     m_arenaRefs.push_back(ArenaRef());
     m_primSlow.push_back(slowIndex);
@@ -1587,9 +1547,6 @@ QRhiScissor Renderer::scissorForClip(quint32 clipIndex) const
     if (clipIndex == ClipNone || clipIndex >= quint32(m_resolvedClipDeviceRects.size()))
         return QRhiScissor(vr.x(), deviceRect().bottom() - vr.bottom(), vr.width(), vr.height());
 
-    // Intersect the axis-aligned entries of the chain; rects are in
-    // QRhiScissor's bottom-left integer convention already. Non-scissorable
-    // entries (null device rect) are skipped: the stencil test handles them.
     QRect r(vr.x(), deviceRect().bottom() - vr.bottom(), vr.width(), vr.height());
     for (quint32 i = clipIndex; i != ClipNone; i = m_resolvedClips[i].parentIndex) {
         if (!m_resolvedClipDeviceRects[i].isNull())
@@ -1603,9 +1560,7 @@ void Renderer::prepareRenderNode(SlowElement &e)
     QSGRenderNodePrivate *rd = QSGRenderNodePrivate::get(e.renderNode);
     const NodeStateRecord &state = m_states[e.stateIndex];
 
-    QMatrix4x4 local;
-    memcpy(local.data(), state.xform, 16 * sizeof(float));
-    rd->m_localMatrix = m_roots[state.rootIndex].abs * local;
+    rd->m_localMatrix = m_roots[state.rootIndex].abs * xformMatrix(state.xform);
     rd->m_matrix = &rd->m_localMatrix;
     rd->m_opacity = state.opacity;
 
@@ -1683,15 +1638,10 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
     QSGMaterialShaderPrivate *sd = QSGMaterialShaderPrivate::get(shader);
     const NodeStateRecord &nsr = m_states[e.stateIndex];
 
-    // Set up the QSGRenderer state that QSGMaterialShader::RenderState reads.
-    QMatrix4x4 local;
-    memcpy(local.data(), nsr.xform, 16 * sizeof(float));
-    m_current_model_view_matrix = m_roots[nsr.rootIndex].abs * local;
+    m_current_model_view_matrix = m_roots[nsr.rootIndex].abs * xformMatrix(nsr.xform);
     m_current_determinant = m_current_model_view_matrix.determinant();
     m_current_opacity = nsr.opacity;
     m_current_projection_matrix[0] = projectionMatrix(0);
-    // Same depth trick as the batch renderer's unmerged path: scale whatever
-    // z the material emits into this element's paint-order slice.
     m_current_projection_matrix[0](2, 2) = m_zRangeValue;
     m_current_projection_matrix[0](2, 3) = m_prims[e.primIndex].z;
     m_current_resource_update_batch = rub;
@@ -1720,15 +1670,11 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
         if (!stages)
             continue;
 
-        // Elements must be null, as documented for updateSampledImage().
         const int count = sd->combinedImageSamplerCount[binding];
         QVarLengthArray<QSGTexture *, 4> textures;
         textures.resize(count, nullptr);
         shader->updateSampledImage(renderState, binding, textures.data(), material, nullptr);
 
-        // Unlike the batch renderer, a missing QSGTexture is not left unbound
-        // but gets the dummy, same as a QSGTexture without a QRhiTexture. Warn
-        // once per material shader and binding, like the batch renderer does.
         const QShaderDescription::VariableType samplerType =
                 sd->combinedImageSamplerType[binding];
         if (!(sd->warnedMissingQSGTextureBindings & (1u << binding))
@@ -1771,9 +1717,6 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
                 }
             }
             if (!rhiTex) {
-                // A QSGTexture may legitimately have no QRhiTexture (e.g. not
-                // yet loaded). The dummy is a 2D texture, so that is only
-                // wrong when the shader expects something else.
                 if (t && !(sd->loggedDummyTextureBindings & (1u << binding))) {
                     sd->loggedDummyTextureBindings |= 1u << binding;
                     if (samplerType != QShaderDescription::Sampler2D) {
@@ -1799,17 +1742,12 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
 
     m_current_resource_update_batch = nullptr;
 
-    // Elements re-prepare on every transform, opacity or root change, which
-    // mostly leaves the bindings as they were. Only differing bindings touch
-    // the srb, and when the layout stands only its resources are updated,
-    // keeping the native object. (Rebuilt native buffers or textures behind
-    // unchanged bindings are picked up by setShaderResources.)
     if (!e.srb) {
         e.srb = m_rhi->newShaderResourceBindings();
         e.srb->setBindings(bindings.cbegin(), bindings.cend());
         if (!e.srb->create()) {
             qCWarning(lcGpuRenderer, "Failed to create slow-path srb");
-            delete e.srb; // retried by the next prepare
+            delete e.srb;
             e.srb = nullptr;
             return;
         }
@@ -1826,18 +1764,12 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
             e.srb->updateResources();
         } else if (!e.srb->create()) {
             qCWarning(lcGpuRenderer, "Failed to create slow-path srb");
-            delete e.srb; // retried by the next prepare
+            delete e.srb;
             e.srb = nullptr;
             return;
         }
     }
 
-    // Pipeline state: premultiplied alpha by default; materials flagged with
-    // UpdatesGraphicsPipelineState can override blend/cull/color-write.
-    // Like the batch renderer, blend when the material asks for it or the
-    // inherited opacity is below 1: an opaque material under a translucent
-    // item still needs the destination. Opacity changes re-prepare slow
-    // elements, so this follows them.
     QSGMaterialShader::GraphicsPipelineState ps;
     ps.blendEnable = (material->flags() & QSGMaterial::Blending) || nsr.opacity <= 0.999f;
     ps.srcColor = QSGMaterialShader::GraphicsPipelineState::One;
@@ -1856,8 +1788,6 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
     ps.separateBlendFactors = false;
     if (shader->flags().testFlag(QSGMaterialShader::UpdatesGraphicsPipelineState))
         shader->updateGraphicsPipelineState(renderState, &ps, material, nullptr);
-    // Blend constants are dynamic state, so retain them per element rather
-    // than including them in the shared pipeline key.
     e.blendConstant = ps.blendConstant;
 
     const QSGGeometry *g = e.node->geometry();
@@ -1886,8 +1816,6 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
             const QSGGeometry::Attribute &a = g->attributes()[i];
             QRhiVertexInputAttribute::Format fmt = QRhiVertexInputAttribute::Float;
             quint32 sz = 0;
-            // Cannot fail: classification already rejected elements with
-            // attributes that have no vertex input format.
             [[maybe_unused]] const bool ok = slowVertexInputFormat(a, &fmt, &sz);
             Q_ASSERT(ok);
             attrs.append({ 0, a.position, fmt, offset });
@@ -1896,9 +1824,7 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
         layout.setAttributes(attrs.cbegin(), attrs.cend());
         pipeline->setVertexInputLayout(layout);
         pipeline->setTopology(topology);
-        pipeline->setShaderResourceBindings(e.srb);
-        pipeline->setRenderPassDescriptor(renderTarget().rpDesc);
-        pipeline->setSampleCount(renderTarget().rt->sampleCount());
+        setPipelineTarget(pipeline, e.srb, renderTarget());
         pipeline->setDepthTest(true);
         pipeline->setDepthWrite(false);
         pipeline->setDepthOp(QRhiGraphicsPipeline::Less);
@@ -1906,17 +1832,14 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
         if (e.stencil) {
             flags |= QRhiGraphicsPipeline::UsesStencilRef;
             pipeline->setStencilTest(true);
-            QRhiGraphicsPipeline::StencilOpState stencilOp;
-            stencilOp.compareOp = QRhiGraphicsPipeline::Equal;
-            stencilOp.failOp = QRhiGraphicsPipeline::Keep;
-            stencilOp.depthFailOp = QRhiGraphicsPipeline::Keep;
-            stencilOp.passOp = QRhiGraphicsPipeline::Keep;
+            constexpr QRhiGraphicsPipeline::StencilOpState stencilOp {
+                .compareOp = QRhiGraphicsPipeline::Equal
+            };
             pipeline->setStencilFront(stencilOp);
             pipeline->setStencilBack(stencilOp);
         }
         QRhiGraphicsPipeline::TargetBlend blend;
         blend.enable = ps.blendEnable;
-        // The enums are defined to be 1:1 with QRhiGraphicsPipeline's.
         blend.srcColor = QRhiGraphicsPipeline::BlendFactor(ps.srcColor);
         blend.dstColor = QRhiGraphicsPipeline::BlendFactor(ps.dstColor);
         blend.srcAlpha = QRhiGraphicsPipeline::BlendFactor(
@@ -1934,7 +1857,6 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
         pipeline->setFlags(flags);
         pipeline->setTargetBlends({ blend });
         pipeline->setCullMode(QRhiGraphicsPipeline::CullMode(ps.cullMode));
-        // Mirrored render targets (layers) flip the winding.
         pipeline->setFrontFace(invertFrontFace() ? QRhiGraphicsPipeline::CW
                                                  : QRhiGraphicsPipeline::CCW);
         if (!pipeline->create()) {
@@ -1952,8 +1874,6 @@ void Renderer::prepareSlowElements(QRhiResourceUpdateBatch *rub)
     if (m_slowElems.empty())
         return;
 
-    // The per-element uniform slices live in one dynamic buffer; growing it
-    // invalidates every srb referencing it.
     bool bufferChanged = false;
     if (!ensureBufferCapacity(m_rhi, m_slowUbuf, QRhiBuffer::Dynamic,
                               QRhiBuffer::UniformBuffer, m_slowUbufBytes, bufferChanged)) {
@@ -1963,10 +1883,6 @@ void Renderer::prepareSlowElements(QRhiResourceUpdateBatch *rub)
     if (bufferChanged)
         markAllSlowElementsDirty();
 
-    // QSGRenderNode promises a prepare() before each render(). The state
-    // handed over in QSGRenderNodePrivate lives in the node and is shared
-    // with every other renderer drawing it (a layer and the window, say), so
-    // it has to be set again each frame too.
     for (SlowElement &e : m_slowElems) {
         if (e.needsPrepare || e.renderNode)
             prepareSlowElement(e, rub);
@@ -1975,11 +1891,6 @@ void Renderer::prepareSlowElements(QRhiResourceUpdateBatch *rub)
     prepareStencilChains(rub);
 }
 
-// Builds (every frame; clip matrices move with roots) the stencil-stamp draw
-// calls for each clip chain used by a stencil-clipped slow element,
-// mirroring the batch renderer's updateClipState: refs accumulate across the
-// frame, the first shape of a chain Replaces at ref, nested ones test Equal
-// and IncrementAndClamp, and content tests Equal against the final value.
 void Renderer::prepareStencilChains(QRhiResourceUpdateBatch *rub)
 {
     m_stencilChains.clear();
@@ -1999,25 +1910,14 @@ void Renderer::prepareStencilChains(QRhiResourceUpdateBatch *rub)
         }
 
         StencilChain chain;
-        // Outermost-first for determinism; the intersection is order-agnostic.
-        // Walk innermost-to-outermost, appending, then reverse once.
         QVarLengthArray<quint32, 8> recs;
         for (quint32 i = clipIndex; i != ClipNone; i = m_clips[i].parentIndex) {
-            if (m_resolvedClipDeviceRects[i].isNull()) // not scissorable
+            if (m_resolvedClipDeviceRects[i].isNull())
                 recs.append(i);
         }
         std::reverse(recs.begin(), recs.end());
-        if (recs.isEmpty()) {
-            // The chain became fully scissorable again (a moving root can
-            // reclassify); ref 0 tests true against the cleared buffer.
-            chain.testRef = 0;
-            chain.stamped = true;
-            e.stencilRef = 0;
-            m_stencilChains.insert(clipIndex, chain);
-            continue;
-        }
 
-        const int base = refCounter + 1;
+        const int base = recs.isEmpty() ? 0 : refCounter + 1;
         for (int j = 0; j < recs.size(); ++j) {
             const ClipRecord &rec = m_clips[recs[j]];
             const QSGGeometry *g = rec.node->geometry();
@@ -2074,7 +1974,7 @@ void Renderer::prepareStencilChains(QRhiResourceUpdateBatch *rub)
         m_stencilChains.insert(clipIndex, chain);
     }
 
-    if (m_stencilChains.isEmpty())
+    if (udata.empty())
         return;
 
     const auto ensureDynBuffer = [this](QRhiBuffer **buf, QRhiBuffer::UsageFlags usage,
@@ -2154,8 +2054,6 @@ QRhiGraphicsPipeline *Renderer::stencilPipelineFor(const QSGGeometry *g, bool fi
     if (!m_shared->stencilVs.isValid() || !m_shared->stencilFs.isValid())
         return nullptr;
     if (!m_stencilSrb) {
-        // Layout reference only; the real srb is (re)created in
-        // prepareStencilChains once the ubuf exists. Make a minimal ubuf now.
         if (!m_stencilUbuf) {
             std::unique_ptr<QRhiBuffer> ubuf(
                     m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, 256));
@@ -2174,35 +2072,27 @@ QRhiGraphicsPipeline *Renderer::stencilPipelineFor(const QSGGeometry *g, bool fi
 
     ps = m_rhi->newGraphicsPipeline();
     ps->setFlags(QRhiGraphicsPipeline::UsesStencilRef);
-    // Color writes off; only the stencil buffer is touched.
     QRhiGraphicsPipeline::TargetBlend blend;
     blend.colorWrite = {};
     ps->setTargetBlends({ blend });
     ps->setStencilTest(true);
-    QRhiGraphicsPipeline::StencilOpState stencilOp;
-    if (first) {
-        stencilOp.compareOp = QRhiGraphicsPipeline::Always;
-        stencilOp.failOp = QRhiGraphicsPipeline::Keep;
-        stencilOp.depthFailOp = QRhiGraphicsPipeline::Keep;
-        stencilOp.passOp = QRhiGraphicsPipeline::Replace;
-    } else {
-        stencilOp.compareOp = QRhiGraphicsPipeline::Equal;
-        stencilOp.failOp = QRhiGraphicsPipeline::Keep;
-        stencilOp.depthFailOp = QRhiGraphicsPipeline::Keep;
-        stencilOp.passOp = QRhiGraphicsPipeline::IncrementAndClamp;
-    }
+    constexpr QRhiGraphicsPipeline::StencilOpState firstStencilOp {
+        .passOp = QRhiGraphicsPipeline::Replace
+    };
+    constexpr QRhiGraphicsPipeline::StencilOpState nextStencilOp {
+        .passOp = QRhiGraphicsPipeline::IncrementAndClamp,
+        .compareOp = QRhiGraphicsPipeline::Equal
+    };
+    const QRhiGraphicsPipeline::StencilOpState &stencilOp = first ? firstStencilOp : nextStencilOp;
     ps->setStencilFront(stencilOp);
     ps->setStencilBack(stencilOp);
     ps->setTopology(topology);
-    ps->setShaderStages({ QRhiShaderStage(QRhiShaderStage::Vertex, m_shared->stencilVs),
-                          QRhiShaderStage(QRhiShaderStage::Fragment, m_shared->stencilFs) });
+    setPipelineShaders(ps, m_shared->stencilVs, m_shared->stencilFs);
     QRhiVertexInputLayout inputLayout;
     inputLayout.setBindings({ QRhiVertexInputBinding(quint32(g->sizeOfVertex())) });
     inputLayout.setAttributes({ QRhiVertexInputAttribute(0, 0, fmt, 0) });
     ps->setVertexInputLayout(inputLayout);
-    ps->setShaderResourceBindings(m_stencilSrb);
-    ps->setRenderPassDescriptor(renderTarget().rpDesc);
-    ps->setSampleCount(renderTarget().rt->sampleCount());
+    setPipelineTarget(ps, m_stencilSrb, renderTarget());
     if (!ps->create()) {
         qCWarning(lcGpuRenderer, "Failed to create stencil clip pipeline");
         delete ps;
@@ -2305,11 +2195,6 @@ quint32 Renderer::pushClip(QSGClipNode *clip, const BuildContext &ctx)
     if (ctx.clipIndex == ClipUnsupported)
         return ClipUnsupported;
 
-    // Rectangular clips are handled analytically in the fragment shader,
-    // under any affine transform. Non-rectangular clip geometry goes through
-    // the stencil path: content under it is forced onto the slow path, which
-    // stamps the clip shapes into the stencil buffer. Geometry the stencil
-    // stamp cannot draw stays unsupported.
     if (!clip->isRectangular()) {
         const QSGGeometry *g = clip->geometry();
         const bool stampable = g && g->vertexCount() > 0
@@ -2348,9 +2233,6 @@ quint32 Renderer::pushClip(QSGClipNode *clip, const BuildContext &ctx)
     return index;
 }
 
-// Resolves one clip into m_resolvedClips / m_resolvedClipDeviceRects (both
-// sized to m_clips). Returns false when the clip turned non-scissorable while
-// slow elements exist.
 bool Renderer::resolveClip(size_t i, const QRect &deviceRect, const QMatrix4x4 &proj,
                            const QMatrix4x4 &invProj)
 {
@@ -2358,33 +2240,18 @@ bool Renderer::resolveClip(size_t i, const QRect &deviceRect, const QMatrix4x4 &
     const quint32 oldKind = m_resolvedClips[i].kind;
 
     if (!c.rectangular) {
-        // Non-rectangular: stencil-only. Content under this chain always
-        // draws through the slow path with a stencil test, so the
-        // analytic record is a pass-through (fragment shaders walking
-        // the chain from a sibling analytic clip must not reject).
-        ResolvedClip &out = m_resolvedClips[i];
-        out.rect[0] = out.rect[1] = -1e30f;
-        out.rect[2] = out.rect[3] = 1e30f;
-        memset(out.inv0, 0, sizeof(out.inv0));
-        memset(out.inv1, 0, sizeof(out.inv1));
-        memset(out.inv3, 0, sizeof(out.inv3));
-        out.parentIndex = c.parentIndex;
-        out.kind = 0;
-        out.pad0 = out.pad1 = 0;
+        m_resolvedClips[i] = ResolvedClip{{-1e30f, -1e30f, 1e30f, 1e30f}, {}, {}, {},
+                                          c.parentIndex, 0, 0, 0};
         m_resolvedClipDeviceRects[i] = QRect();
         return true;
     }
 
-    // Same matrix chain the node updater feeds the batch renderer's
-    // updateClipState: projection (native NDC) * clip combined matrix.
     const QMatrix4x4 sceneMatrix = m_roots[c.rootIndex].abs * c.local;
     const QMatrix4x4 m = proj * sceneMatrix;
 
     const bool noRotate = qFuzzyIsNull(m(0, 1)) && qFuzzyIsNull(m(1, 0));
     const bool isRotate90 = qFuzzyIsNull(m(0, 0)) && qFuzzyIsNull(m(1, 1));
     if ((!noRotate && !isRotate90) || !qFuzzyIsNull(m(3, 0)) || !qFuzzyIsNull(m(3, 1))) {
-        // Transformed rectangle: tested analytically in the fragment
-        // shader by mapping the scene position back into clip space.
         const QMatrix4x4 inv = sceneMatrix.inverted();
         ResolvedClip &out = m_resolvedClips[i];
         out.rect[0] = float(c.bbox.left());
@@ -2400,12 +2267,10 @@ bool Renderer::resolveClip(size_t i, const QRect &deviceRect, const QMatrix4x4 &
         out.kind = 1;
         if (oldKind != 1)
             m_runClipsStale = true;
-        // The slow path cannot scissor this; if a previously axis-aligned
-        // chain turned non-AABB under a moving root, reclassify.
         if (!m_clipChainHasNonAabb[i]) {
             m_clipChainHasNonAabb[i] = 1;
             if (!m_slowElems.empty())
-                return false; // full rebuild re-evaluates slow elements
+                return false;
         }
         m_resolvedClipDeviceRects[i] = QRect();
         return true;
@@ -2435,47 +2300,25 @@ bool Renderer::resolveClip(size_t i, const QRect &deviceRect, const QMatrix4x4 &
     const qint32 ix2 = qRound((fx2 + 1) * deviceRect.width() * qreal(0.5));
     const qint32 iy2 = qRound((fy2 + 1) * deviceRect.height() * qreal(0.5));
 
-    // Bottom-left-origin integer rect, like QRhiScissor. Chains are
-    // walked (not pre-intersected) both in the shader and in
-    // scissorForClip, matching the batch renderer's per-clip rounding.
     const QRect devRect(ix1, iy1, ix2 - ix1, iy2 - iy1);
     if (usesGlesRecords(m_rhi) && m_resolvedClipDeviceRects[i].isEmpty() != devRect.isEmpty())
         m_runClipsStale = true;
     m_resolvedClipDeviceRects[i] = devRect;
 
-    // Map the snapped integer rect back to scene space through the
-    // inverse projection; this is orientation- and dpr-agnostic (grab
-    // layers render with a mirrored projection, for example). Pixel
-    // centers never lie on the snapped boundaries, so the shader's
-    // inclusion test is deterministic and matches the scissor exactly.
     const QPointF s0 = invProj.map(
             QPointF(devRect.x() / (deviceRect.width() * 0.5) - 1.0,
                     devRect.y() / (deviceRect.height() * 0.5) - 1.0));
     const QPointF s1 = invProj.map(
             QPointF((devRect.x() + devRect.width()) / (deviceRect.width() * 0.5) - 1.0,
                     (devRect.y() + devRect.height()) / (deviceRect.height() * 0.5) - 1.0));
-    ResolvedClip &out = m_resolvedClips[i];
-    out.rect[0] = float(qMin(s0.x(), s1.x()));
-    out.rect[1] = float(qMin(s0.y(), s1.y()));
-    out.rect[2] = float(qMax(s0.x(), s1.x()));
-    out.rect[3] = float(qMax(s0.y(), s1.y()));
-    memset(out.inv0, 0, sizeof(out.inv0));
-    memset(out.inv1, 0, sizeof(out.inv1));
-    memset(out.inv3, 0, sizeof(out.inv3));
-    out.parentIndex = c.parentIndex;
-    out.kind = 0;
-    out.pad0 = out.pad1 = 0;
+    m_resolvedClips[i] = ResolvedClip{{float(qMin(s0.x(), s1.x())), float(qMin(s0.y(), s1.y())),
+                                       float(qMax(s0.x(), s1.x())), float(qMax(s0.y(), s1.y()))},
+                                      {}, {}, {}, c.parentIndex, 0, 0, 0};
     if (oldKind != 0)
         m_runClipsStale = true;
     return true;
 }
 
-// Re-derives the scene-space AABB of every clip from the current root
-// matrices, replicating the batch renderer's scissor computation (NDC-based
-// with qRound to integer device pixels) bit-for-bit so boundary pixels agree.
-// Returns false when a clip's transform no longer maps AABBs to AABBs, which
-// invalidates the whole approach for that clip (handled by a full rebuild
-// that reclassifies the subtree as unsupported).
 bool Renderer::resolveClips()
 {
     m_resolvedClips.resize(m_clips.size());
@@ -2491,10 +2334,6 @@ bool Renderer::resolveClips()
     return true;
 }
 
-// Re-resolves the clips whose matrix changed through state patches: clips
-// patched directly, and (when rootsChanged) clips under roots the last sweep
-// moved. Chains are walked rather than pre-intersected, so a clip's resolved
-// form does not depend on its parent's and the rest stand.
 bool Renderer::resolvePatchedClips(bool rootsChanged)
 {
     if (m_resolvedClips.size() != m_clips.size())
@@ -2514,13 +2353,6 @@ bool Renderer::resolvePatchedClips(bool rootsChanged)
     return true;
 }
 
-// Walks the scene in paint order, carrying the traversal context. The
-// default QSGNodeUpdater only refreshes node state inside dirty subtrees, so
-// the renderer computes state itself instead of relying on
-// QSGBasicGeometryNode::matrix() / inheritedOpacity().
-// Best-fit allocation from the freed-span list, splitting larger holes;
-// appends fresh slots when nothing fits. Freed records need no clearing:
-// only slots referenced by the order buffer are ever drawn.
 quint32 Renderer::allocatePrimSlots(quint32 count)
 {
     int best = -1;
@@ -2568,9 +2400,6 @@ quint32 Renderer::allocateStateSlot()
     return quint32(m_states.size() - 1);
 }
 
-// Returns a removed node's records to the free lists. Arena bytes and
-// gradient stops stay allocated (both are append-only); their waste is
-// counted and triggers a compacting full rebuild when excessive.
 void Renderer::freeSpan(const PrimSpan &span)
 {
     for (quint32 p = span.firstPrim; p < span.firstPrim + span.capacity; ++p) {
@@ -2589,8 +2418,7 @@ void Renderer::freeSpan(const PrimSpan &span)
             m_arenaWasteBytes += size_t(ref.vertexCount) * arenaStrideFor(ref.family);
             if (ref.indexCount > 0) {
                 m_arenaWasteBytes += size_t(ref.indexCount)
-                        * (arenaIndexFormatFor(ref.family) == QRhiCommandBuffer::IndexUInt32
-                           ? 4 : 2);
+                        * arenaIndexBytes(arenaIndexFormatFor(ref.family));
             }
             m_arenaRefs[p] = ArenaRef();
         }
@@ -2624,9 +2452,6 @@ void Renderer::updateTextureSlot(TextureSet &set, int slot, QRhiTexture *texture
     }
 }
 
-// Retargets every set entry carrying this logical texture to its new
-// backing QRhiTexture (glyph atlas resize, layer resize). Slot bits and
-// refcounts stand; only the SRBs need rebuilding.
 void Renderer::retargetTextureEntries(const void *source, QRhiTexture *newTexture)
 {
     for (TextureSet &set : m_textureSets) {
@@ -2653,9 +2478,6 @@ bool Renderer::TextureSet::hasSamplerConflict(const QRhiTexture *texture,
     });
 }
 
-// The scene walk assigns indices before buffer creation and uploads. Keep
-// those indices stable across rebuilds and backing-store changes. QRhi
-// versions a table if an overwritten descriptor is still in flight.
 void Renderer::assignBindlessTextureSlot(quint32 p, bool existingOnly)
 {
     const TexRef &tex = m_primTex[p];
@@ -2682,8 +2504,6 @@ void Renderer::assignBindlessTextureSlot(quint32 p, bool existingOnly)
     TextureSet &set = m_textureSets[pageIndex];
     BindlessPage &page = *set.page;
     if (slot < 0) {
-        // Use fresh slots in the allocated range, then recycle the oldest
-        // hole. Texture churn alone should never enlarge a scene's range.
         if (page.freeSlots.isEmpty() || set.entries.size() < page.textureRange.width()) {
             slot = set.entries.size();
             set.entries.append({});
@@ -2710,10 +2530,6 @@ void Renderer::assignBindlessTextureSlot(quint32 p, bool existingOnly)
             | (quint32(slot) << 13) | (quint32(sampler) << 23);
 }
 
-// Slot assignment for prims created by a structural walk: unlike the full
-// rebuild's paint-order pass this searches every set (preferring one that
-// already holds the texture, then slots released by freed spans) so reused
-// textures do not duplicate entries.
 void Renderer::assignIncrementalTextureSlot(quint32 p)
 {
     if (m_shared->bindlessLayout) {
@@ -2747,7 +2563,6 @@ void Renderer::assignIncrementalTextureSlot(quint32 p)
         }
     }
     if (foundSet < 0 && staleSet >= 0) {
-        // Same logical texture, new backing store: refresh in place.
         retargetTextureEntries(tex.source, tex.texture);
         foundSet = staleSet;
         foundSlot = staleSlot;
@@ -2776,10 +2591,6 @@ void Renderer::assignIncrementalTextureSlot(quint32 p)
     m_prims[p].kindTex = (m_prims[p].kindTex & ~0xf00u) | (quint32(foundSlot) << 8);
 }
 
-// Depth z for prims added by a structural walk: midpoints of the gap
-// between their existing paint-order neighbors. Renormalizes every z (a
-// full prim re-upload, but no reclassification) when an existing prim is
-// out of order (a moved node) or a gap is exhausted.
 void Renderer::assignIncrementalZ()
 {
     const quint32 n = quint32(m_paintOrder.size());
@@ -2845,8 +2656,6 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
             if (rit != m_nodeToRootSlot.constEnd()) {
                 slot = rit.value();
                 if (ctx.rootSlot > slot) {
-                    // patchRootMatrix's forward sweep needs parents at lower
-                    // slots; a reparent that breaks the invariant rebuilds.
                     m_structuralAbort = true;
                     return;
                 }
@@ -2856,8 +2665,6 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
                 const QMatrix4x4 abs = m_roots[ctx.rootSlot].abs * root.local;
                 ctx.rootScaleChanged = false;
                 if (abs != root.abs) {
-                    // The reused records below hold root-relative transforms
-                    // that do not see this; the scale-derived parameters do.
                     ctx.rootScaleChanged = !sameScale(abs, root.abs);
                     root.abs = abs;
                     m_dirtyRoots.add(slot);
@@ -2874,8 +2681,6 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
                 m_roots.push_back(root);
                 m_nodeToRootSlot.insert(t, slot);
                 m_dirtyRoots.add(slot);
-                // Reused records move to the new root and see that as a
-                // transform change.
                 ctx.rootScaleChanged = false;
             }
             ctx.rootSlot = slot;
@@ -2902,26 +2707,18 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
             }
             break;
         }
-        // Non-rectangular clips cannot be tested analytically by the fast
-        // shaders; everything under them draws through the slow path, which
-        // stencils the clip shapes.
         const bool forceSlow = ctx.clipIndex != ClipNone
                 && m_clipChainHasNonRect[ctx.clipIndex];
 
         if (m_structuralWalk) {
             const auto it = m_nodeToPrim.find(gn);
             if (it != m_nodeToPrim.end() && !forceSlow && !m_dirtyPrimNodes.contains(gn)) {
-                // Reuse: the records stand; only the inherited state (and
-                // with it the pass membership and scale-derived parameters)
-                // may have changed.
                 PrimSpan &span = it.value();
                 span.lastVisit = m_walkGeneration;
                 NodeStateRecord &state = m_states[span.stateIndex];
                 const bool rootChanged = state.rootIndex != ctx.rootSlot;
                 const bool xformChanged = rootChanged
                         || memcmp(state.xform, ctx.local.constData(), 16 * sizeof(float)) != 0;
-                // A different root can have any scale; under the same one
-                // only a root-relative scale change matters.
                 const bool scaleChanged = ctx.rootScaleChanged || rootChanged
                         || (xformChanged && stateChangeAffectsScale(
                                 m_prims[span.firstPrim].kindTex & 0xffu, state.xform,
@@ -2958,12 +2755,9 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
         const QMatrix4x4 abs = m_roots[ctx.rootSlot].abs * ctx.local;
         if (forceSlow || !buildPrimsForNode(gn, abs, rub, &built) || usesGlesOutlineMaterial(m_rhi, built)) {
             if (m_structuralWalk) {
-                // Slow content appearing is a layout change only the full
-                // walk expresses.
                 m_structuralAbort = true;
                 return;
             }
-            // Fall back to drawing this node through its own material shader.
             if (!addSlowElement(gn, nullptr, ctx))
                 ++m_skippedNodes;
             break;
@@ -2971,20 +2765,12 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
         if (built.isEmpty())
             break;
 
-        NodeStateRecord state;
-        memcpy(state.xform, ctx.local.constData(), 16 * sizeof(float));
-        state.opacity = ctx.opacity;
-        state.clipIndex = ctx.clipIndex;
-        state.rootIndex = ctx.rootSlot;
-        state.flags = 0;
+        const NodeStateRecord state = makeStateRecord(ctx.local, ctx.opacity,
+                                                      ctx.clipIndex, ctx.rootSlot);
         const quint32 stateIndex = allocateStateSlot();
         m_states[stateIndex] = state;
         m_dirtyStates.add(stateIndex);
 
-        // Nodes with a history of prim-count changes (changing text) get
-        // slack: degenerate copies of the last prim (zero rect, no fragments)
-        // that in-place patches can grow into. Quad-only, alpha-only spans;
-        // arena spans would need arena slack too.
         quint32 slack = 0;
         if (m_slackNodes.contains(gn)) {
             bool slackable = true;
@@ -3006,7 +2792,7 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
             PrimRecord prim = bp.prim;
             prim.stateIndex = stateIndex;
             prim.kindTex |= bp.baseOpaque ? (1u << 12) : 0;
-            prim.z = -1.0f; // assigned by the paint-order z pass
+            prim.z = -1.0f;
             m_prims[p] = prim;
             m_primTex[p] = bp.tex;
             m_primSet[p] = AnySet;
@@ -3020,8 +2806,6 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
                 ref.topology = bp.arenaTopology;
                 ref.family = bp.arenaFamily;
                 const quint32 stride = arenaStrideFor(bp.arenaFamily);
-                // Pad so firstVertex lands exactly on a stride boundary; the
-                // arena mixes vertex layouts of different strides.
                 while (m_arenaVertexData.size() % stride != 0)
                     m_arenaVertexData.push_back(0);
                 ref.firstVertex = quint32(m_arenaVertexData.size() / stride);
@@ -3035,10 +2819,7 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
                 }
                 ref.indexCount = bp.arenaIndexCount;
                 if (bp.arenaIndexCount > 0) {
-                    const quint32 isize = arenaIndexFormatFor(bp.arenaFamily)
-                                    == QRhiCommandBuffer::IndexUInt32 ? 4 : 2;
-                    // Metal requires 4-byte-aligned index buffer offsets, so
-                    // pad to 4 regardless of the index size.
+                    const quint32 isize = arenaIndexBytes(arenaIndexFormatFor(bp.arenaFamily));
                     while (m_arenaIndexData.size() % 4 != 0)
                         m_arenaIndexData.push_back(0);
                     ref.firstIndex = quint32(m_arenaIndexData.size() / isize);
@@ -3070,7 +2851,7 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
             placeholder.rect[0] = placeholder.rect[1] = 0.0f;
             placeholder.rect[2] = placeholder.rect[3] = 0.0f;
             placeholder.color = 0;
-            placeholder.extra[3] = 0.0f; // no gradient stop reference
+            placeholder.extra[3] = 0.0f;
             m_prims[p] = placeholder;
             m_primTex[p] = m_primTex[last];
             m_primSet[p] = AnySet;
@@ -3108,14 +2889,6 @@ void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceU
     }
 }
 
-// Assigns paint-order z values, builds the order buffer (opaque
-// front-to-back, then alpha back-to-front), assigns textures to texture-set
-// slots and segments the order buffer into runs.
-// Assigns the persistent per-prim properties that depend on paint order:
-// the depth-buffer z and the texture set/slot. These live with the records
-// (not the draw list) so order regeneration does not have to touch them;
-// incremental structural updates will assign z by midpoint insertion and
-// only renormalize when the strictly-decreasing walk finds violations.
 void Renderer::assignZAndTextureSets()
 {
     const quint32 paintCount = quint32(m_paintOrder.size());
@@ -3124,14 +2897,11 @@ void Renderer::assignZAndTextureSets()
     for (quint32 k = 0; k < paintCount; ++k)
         m_prims[m_paintOrder[k]].z = 1.0f - float(k + 1) * zRange;
 
-    // Slow elements and untextured primitives can join any set.
     m_primSet.assign(m_prims.size(), AnySet);
     if (m_shared->bindlessLayout) {
         if (m_textureSets.empty()) {
             m_textureSets.emplace_back().page = std::make_unique<BindlessPage>();
         } else {
-            // Retain indices for surviving textures and free old slots before
-            // deciding whether new textures need an overflow page.
             for (TextureSet &set : m_textureSets)
                 std::fill(set.refs.begin(), set.refs.end(), 0);
             for (quint32 p : m_paintOrder) {
@@ -3156,18 +2926,13 @@ void Renderer::assignZAndTextureSets()
         return;
     }
 
-    // The layout is identical for every texture set and does not change on
-    // a scene rebuild. Keep the SRBs so resource updates can reuse their
-    // native descriptor sets instead of consuming new pool allocations.
     for (TextureSet &set : m_textureSets) {
         set.entries.clear();
         set.refs.clear();
     }
     if (m_textureSets.empty())
-        m_textureSets.push_back(TextureSet()); // set 0 exists even with no textures
+        m_textureSets.push_back(TextureSet());
     size_t setIndex = 0;
-    // QRhi applies OpenGL sampler state to the texture object. Two slots
-    // using that texture must agree on the sampler until the next set bind.
     const bool checkSamplerConflicts = m_rhi->backend() == QRhi::OpenGLES2;
     m_textureSetSrbsDirty = true;
 
@@ -3197,7 +2962,6 @@ void Renderer::assignZAndTextureSets()
         }
         ++set->refs[found];
         m_primSet[i] = quint32(setIndex);
-        // Replace only the slot bits; bit 12 carries baseOpaque.
         m_prims[i].kindTex = (m_prims[i].kindTex & ~0xf00u) | (quint32(found) << 8);
     }
     for (size_t i = setIndex + 1; i < m_textureSets.size(); ++i)
@@ -3205,13 +2969,6 @@ void Renderer::assignZAndTextureSets()
     m_textureSets.resize(setIndex + 1);
 }
 
-// A render node without DepthAwareRendering may emit any z, or none, and
-// may draw with or without depth testing. Opaque content drawn early in a
-// depth-tested pass would then be overwritten by the node even when it is
-// above it in paint order (or would depth-reject a node that tests against
-// it), so the opaque pass has to go, as m_forceNoDepthBuffer does in the
-// batch renderer. Only valid while m_slowElems is current, i.e. with no
-// pending rebuild that would drop removed render nodes.
 bool Renderer::hasDepthUnawareRenderNode() const
 {
     if (m_nodeToSlow.isEmpty())
@@ -3257,11 +3014,6 @@ void Renderer::buildDrawList()
         };
 
         const auto handlePrim = [this, &run, &flushRun](quint32 i) {
-            // Quad, arena (family/topology) and slow transitions
-            // end the run, as does a texture set switch; set-agnostic prims
-            // ride along in whatever run is current. Fills and strokes share
-            // one pipeline when unified, so they count as one family here
-            // (the per-prim family in the ArenaRef stays exact).
             const ArenaTopology topo = m_arenaRefs[i].topology;
             ArenaFamily family = m_arenaRefs[i].family;
             if (m_curveUnified && family == ArenaFamily::CurveStroke)
@@ -3277,18 +3029,12 @@ void Renderer::buildDrawList()
                 if (newSet)
                     run.setIndex = primSet;
             }
-            // A subpixel glyph selects dual-source blending for the whole alpha run.
             run.hasSubpixelText |= (m_prims[i].kindTex & 0xffu) == quint32(MaterialKind::SdfTextSubpixel);
             m_order.push_back(i);
             ++run.count;
         };
 
         if (opaquePass) {
-            // Depth testing resolves the paint order for opaque content, so
-            // prims regroup by draw family: interleaved quad/arena/slow
-            // content would otherwise fragment into a run per transition.
-            // Reverse paint order within each group keeps the front-to-back
-            // early-z benefit.
             constexpr quint32 quadBucket = 0;
             constexpr quint32 arenaBase = 1;
             constexpr quint32 slowBucket = arenaBase + quint32(ArenaFamilyCount) * 2;
@@ -3315,16 +3061,6 @@ void Renderer::buildDrawList()
                     handlePrim(i);
             }
         } else {
-            // Strict back-to-front: instances within a draw rasterize in
-            // order, preserving the painter's algorithm without any overlap
-            // analysis.
-            // A promoted core only stands in for its fringe's interior
-            // while opaque; under inherited opacity it would blend twice.
-            // Without an opaque pass, opaque prims draw here too (blending
-            // an opaque fragment is a no-op) and cores are dropped, the
-            // fringe covering the full shape as under inherited opacity.
-            // Nothing writes depth then, so the alpha pipelines' depth test
-            // always passes against the cleared buffer.
             for (quint32 k = 0; k < paintCount; ++k) {
                 const quint32 i = m_paintOrder[k];
                 if ((m_noOpaquePass || !m_primIsOpaque[i]) && !m_primIsCore[i])
@@ -3339,16 +3075,11 @@ void Renderer::buildDrawList()
     addPrims(false);
 }
 
-// Quads under axis-aligned clip chains are clamped to the clip rect in the
-// vertex shader when their own transform maps AABBs to AABBs, so only runs
-// holding other clipped content need the fragment clip test. Runs and order
-// are unaffected, so a change in the inputs only needs this pass again.
 void Renderer::classifyRunClips()
 {
     const bool gles = usesGlesRecords(m_rhi);
     const bool deferQuads = !gles && canDeferQuadPipelines(m_rhi);
     const bool deferBuiltin = deferQuads && !m_noOpaquePass;
-    bool simpleGlFill = deferBuiltin && desktopGlSimpleFillRequested(m_rhi) && !m_shared->bindlessLayout;
     unsigned required = 0;
     unsigned quadRequired = 0;
     unsigned subpixelRequired = 0;
@@ -3358,8 +3089,6 @@ void Renderer::classifyRunClips()
         run.hasClips = false;
         for (quint32 j = 0; j < run.count && !run.hasClips; ++j) {
             const quint32 i = m_order[run.base + j];
-            // Not m_states[i]: slack placeholder records copy their source
-            // prim's stateIndex and have no state slot of their own.
             const NodeStateRecord &state = m_states[m_prims[i].stateIndex];
             if (state.clipIndex == ClipNone)
                 continue;
@@ -3378,7 +3107,6 @@ void Renderer::classifyRunClips()
         }
         if (gles && !run.slow && run.arenaTopology == ArenaTopology::None)
             required |= 1u << (2u * unsigned(!run.hasClips) + unsigned(!run.opaque));
-        // Slow materials and stencil stamps have their own demand caches.
         if (deferBuiltin && !run.slow) {
             if (run.arenaTopology != ArenaTopology::None) {
                 const unsigned index = unsigned(run.arenaFamily) * 8
@@ -3388,22 +3116,14 @@ void Renderer::classifyRunClips()
             } else {
                 const unsigned bit = 1u << (2u * unsigned(!run.hasClips) + unsigned(!run.opaque));
                 (run.hasSubpixelText ? subpixelRequired : quadRequired) |= bit;
-                if (simpleGlFill && !run.hasClips && !run.hasSubpixelText) {
-                    const auto order = std::span(m_order).subspan(run.base, run.count);
-                    simpleGlFill = std::ranges::all_of(order, [this](quint32 index) {
-                        return supportsDesktopGlSimpleFill(m_prims[index]);
-                    });
-                }
             }
         }
     }
     if (deferBuiltin && !m_runs.empty()) {
         auto &state = deferredQuadPipelines[this];
         state.resolved &= state.eligible && state.required == quadRequired
-                && state.subpixelRequired == subpixelRequired && state.arenaRequired == arenaRequired
-                && state.simpleGlFill == simpleGlFill;
+                && state.subpixelRequired == subpixelRequired && state.arenaRequired == arenaRequired;
         state.eligible = true;
-        state.simpleGlFill = simpleGlFill;
         state.required = quadRequired;
         state.subpixelRequired = subpixelRequired;
         state.arenaRequired = arenaRequired;
@@ -3458,11 +3178,6 @@ void Renderer::classifyRunClips()
     m_runClipsStale = false;
 }
 
-// Packs one indirect draw command per arena element, in paint order and
-// contiguous per run, so an arena run becomes one multi-draw per span of
-// same-indexedness elements instead of one draw call per element. The
-// commands are static between draw-list changes: in-place patches must
-// keep element shapes, so counts and offsets never move under them.
 void Renderer::buildArenaIndirectData()
 {
     m_arenaIndirectData.clear();
@@ -3546,7 +3261,7 @@ void Renderer::rebuildScene(QRhiResourceUpdateBatch *rub)
     m_clipChainHasNonAabb.clear();
     m_clipChainHasNonRect.clear();
     m_roots.clear();
-    m_roots.push_back(RootInfo()); // slot 0: implicit identity root
+    m_roots.push_back(RootInfo());
     m_nodeToPrim.clear();
     m_nodeToRootSlot.clear();
     m_opacityCulledNodes.clear();
@@ -3571,7 +3286,7 @@ void Renderer::rebuildScene(QRhiResourceUpdateBatch *rub)
     buildDrawList();
     buildArenaIndirectData();
     syncRootMatrixData();
-    resolveClips(); // roots were just validated in pushClip
+    resolveClips();
 
     m_needsFullRebuild = false;
     m_needsStructuralUpdate = false;
@@ -3593,16 +3308,8 @@ void Renderer::rebuildScene(QRhiResourceUpdateBatch *rub)
     }
 }
 
-// Applies add/remove/blocked changes without reclassifying unchanged nodes:
-// the same paint-order walk runs in reuse mode, keeping live spans (updating
-// their state records when the inherited context changed), classifying only
-// new or dirty nodes into free-listed slots, and freeing whatever it did not
-// visit. Anything the walk cannot express falls back to a full rebuild.
 void Renderer::structuralUpdateScene(QRhiResourceUpdateBatch *rub)
 {
-    // Slow elements interleave per-element UBO slices and SRBs that only
-    // the full walk lays out; excessive waste needs the rebuild's
-    // compaction.
     const bool fragmented =
             (m_prims.size() > 4096 && size_t(m_livePrimSlots) * 2 < m_prims.size())
             || (m_arenaWasteBytes > 65536 && m_arenaWasteBytes * 2 > m_arenaVertexData.size())
@@ -3645,7 +3352,7 @@ void Renderer::structuralUpdateScene(QRhiResourceUpdateBatch *rub)
     }
     for (auto it = m_nodeToRootSlot.begin(); it != m_nodeToRootSlot.end(); ) {
         if (m_roots[it.value()].lastVisit != m_walkGeneration) {
-            m_roots[it.value()].node = nullptr; // slot leaks until a rebuild
+            m_roots[it.value()].node = nullptr;
             it = m_nodeToRootSlot.erase(it);
         } else {
             ++it;
@@ -3662,7 +3369,7 @@ void Renderer::structuralUpdateScene(QRhiResourceUpdateBatch *rub)
         rebuildScene(rub);
         return;
     }
-    m_clipsNeedResolveUpload = true; // clip indices were renumbered
+    m_clipsNeedResolveUpload = true;
 
     m_needsStructuralUpdate = false;
     m_drawListUploadPending = true;
@@ -3672,10 +3379,6 @@ void Renderer::structuralUpdateScene(QRhiResourceUpdateBatch *rub)
             int(m_nodeToPrim.size()), int(m_freeSpans.size()), int(m_paintOrder.size()));
 }
 
-// Computes the state inherited from above the given node (exclusive): the
-// nearest promoted root and the transform/opacity accumulated below it.
-// Returns false when the node is not reachable from the root, i.e. it is in
-// the middle of being removed.
 bool Renderer::computeInheritedState(QSGNode *node, quint32 *rootSlot, QMatrix4x4 *local,
                                      float *opacity) const
 {
@@ -3692,9 +3395,7 @@ bool Renderer::computeInheritedState(QSGNode *node, quint32 *rootSlot, QMatrix4x
     *local = QMatrix4x4();
     *opacity = 1.0f;
 
-    // Opacity accumulates over the whole chain; the transform restarts below
-    // the nearest promoted root.
-    qsizetype restartAfter = -1; // index in chain of the nearest promoted root
+    qsizetype restartAfter = -1;
     for (qsizetype i = 0; i < chain.size(); ++i) {
         if (chain[i]->type() == QSGNode::OpacityNodeType)
             *opacity *= static_cast<QSGOpacityNode *>(chain[i])->opacity();
@@ -3718,17 +3419,12 @@ bool Renderer::computeInheritedState(QSGNode *node, quint32 *rootSlot, QMatrix4x
     return true;
 }
 
-// Updates a promoted root's local matrix. The absolute matrices are
-// re-derived once per frame by finishStatePatches(), however many roots
-// moved.
 void Renderer::patchRootMatrix(quint32 slot, const QMatrix4x4 &newLocal)
 {
     m_roots[slot].local = newLocal;
     m_pendingRootPatches.push_back(slot);
 }
 
-// Updates the root-relative matrix of a clip whose ancestors moved below
-// its root. Re-resolved by finishStatePatches().
 void Renderer::patchClip(quint32 clipIndex, const QMatrix4x4 &local)
 {
     ClipRecord &c = m_clips[clipIndex];
@@ -3741,14 +3437,6 @@ void Renderer::patchClip(quint32 clipIndex, const QMatrix4x4 &local)
     m_anyClipPatched = true;
 }
 
-// Completes the state patches of a frame. Re-derives the absolute matrices
-// of the patched roots and their descendants in one forward sweep (parents
-// always precede children in m_roots), re-prepares the slow elements below
-// roots that moved, and re-resolves only the clips that moved, either with
-// their root or through patchClip(). Translation alone, as in scrolling,
-// leaves the records below the roots untouched; a scale change refreshes
-// the scale-derived parameters beneath each affected root. Returns false
-// when clip resolution requires a rebuild.
 bool Renderer::finishStatePatches()
 {
     bool rootsChanged = false;
@@ -3768,7 +3456,7 @@ bool Renderer::finishStatePatches()
                 continue;
             const QMatrix4x4 abs = m_roots[root.parentSlot].abs * root.local;
             if (abs == root.abs) {
-                m_rootChanged[s] = 0; // descendants stay put too
+                m_rootChanged[s] = 0;
                 continue;
             }
             if (mapsAabbToAabb(root.abs) != mapsAabbToAabb(abs))
@@ -3783,7 +3471,6 @@ bool Renderer::finishStatePatches()
                 refreshScaleDependentPrimsBelow(root.node, s);
         }
 
-        // Slow elements bake the absolute transform into their uniforms.
         if (rootsChanged) {
             for (SlowElement &e : m_slowElems) {
                 if (m_rootChanged[m_states[e.stateIndex].rootIndex])
@@ -3802,8 +3489,6 @@ bool Renderer::finishStatePatches()
     return ok;
 }
 
-// Drops the state patch bookkeeping when the frame falls back to a walk,
-// which re-derives roots and clips from the tree.
 void Renderer::discardStatePatches()
 {
     m_pendingRootPatches.clear();
@@ -3813,9 +3498,6 @@ void Renderer::discardStatePatches()
     }
 }
 
-// Refreshes the scale-derived parameters of the records anchored at the
-// given root after its absolute scale changed. Nested promoted roots are
-// left to their own entry in the patchRootMatrix sweep.
 void Renderer::refreshScaleDependentPrimsBelow(QSGNode *node, quint32 rootSlot)
 {
     for (QSGNode *child = node->firstChild(); child; child = child->nextSibling()) {
@@ -3828,24 +3510,18 @@ void Renderer::refreshScaleDependentPrimsBelow(QSGNode *node, quint32 rootSlot)
             const auto it = m_nodeToPrim.constFind(gn);
             if (it != m_nodeToPrim.constEnd()
                     && m_states[it.value().stateIndex].rootIndex == rootSlot) {
-                QMatrix4x4 local;
-                memcpy(local.data(), m_states[it.value().stateIndex].xform, 16 * sizeof(float));
-                refreshScaleDependentPrims(gn, it.value(), local);
+                refreshScaleDependentPrims(gn, it.value(),
+                                           xformMatrix(m_states[it.value().stateIndex].xform));
             }
         }
         refreshScaleDependentPrimsBelow(child, rootSlot);
     }
 }
 
-// Rewrites the NodeState records of the geometry nodes in this subtree after
-// a transform or opacity change. Returns false when the change cannot be
-// expressed as a state patch (unsupported clip context; opacity crossing the
-// opaque threshold changes the paint-order lists; a node left out for its
-// near-zero opacity becomes visible).
 bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float opacity)
 {
     if (node->isSubtreeBlocked())
-        return true; // was blocked when built too, nothing recorded beneath
+        return true;
 
     const QMatrix4x4 *childLocal = &local;
     QMatrix4x4 combined;
@@ -3855,9 +3531,6 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
         QSGTransformNode *t = static_cast<QSGTransformNode *>(node);
         const auto it = m_nodeToRootSlot.constFind(t);
         if (it != m_nodeToRootSlot.constEnd()) {
-            // The subtree below the promoted root stores root-relative state
-            // that is unaffected by this change; only the root moves. Still
-            // descend for opacity, with the transform restarting at identity.
             patchRootMatrix(it.value(), local * t->matrix());
             combined = QMatrix4x4();
             childLocal = &combined;
@@ -3871,9 +3544,6 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
         opacity *= static_cast<QSGOpacityNode *>(node)->opacity();
         break;
     case QSGNode::ClipNodeType: {
-        // The clip rect is stored relative to its root, under the same
-        // matrix as the clip node's children (clip nodes have no transform
-        // of their own); only clips the last walk recorded can be patched.
         const auto it = m_clipNodeToIndex.constFind(node);
         if (it == m_clipNodeToIndex.constEnd())
             return false;
@@ -3899,9 +3569,8 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
             for (quint32 p = span.firstPrim; p < span.firstPrim + span.primCount; ++p) {
                 const bool baseOpaque = m_prims[p].kindTex & (1u << 12);
                 if (quint8(baseOpaque && opacity > 0.999f) != m_primIsOpaque[p])
-                    return false; // opaque/alpha list membership changed
+                    return false;
             }
-            // Slow elements re-derive their uniforms from the state record.
             if (m_primSlow[span.firstPrim] != SlowNone)
                 m_slowElems[m_primSlow[span.firstPrim]].needsPrepare = true;
             NodeStateRecord &state = m_states[span.stateIndex];
@@ -3909,9 +3578,6 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
                     && mapsAabbToAabb(state.xform) != mapsAabbToAabb(local)) {
                 m_runClipsStale = true;
             }
-            // Root moves are refreshed by finishStatePatches(); here only
-            // the root-relative scale can change (not with translation,
-            // rotation or opacity).
             const bool scaleChanged = stateChangeAffectsScale(
                     m_prims[span.firstPrim].kindTex & 0xffu, state.xform, local);
             memcpy(state.xform, local.constData(), 16 * sizeof(float));
@@ -3920,7 +3586,7 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
             if (scaleChanged)
                 refreshScaleDependentPrims(gn, span, local);
         } else if (opacity >= 0.001f && m_opacityCulledNodes.contains(gn)) {
-            return false; // becomes visible; only a walk can add its records
+            return false;
         }
         break;
     }
@@ -3935,15 +3601,10 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
     return true;
 }
 
-// Re-runs quad extraction for a node whose geometry/material changed in
-// place. Returns false when the node's drawability, prim count, textures or
-// opaqueness changed (those need the full rebuild).
 bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *rub)
 {
     const auto it = m_nodeToPrim.constFind(gn);
     if (it == m_nodeToPrim.constEnd()) {
-        // The walk omits blocked subtrees. Unblocking triggers a structural
-        // update that picks up their latest geometry and material.
         return nodeUpdater()->isNodeBlocked(gn, rootNode());
     }
 
@@ -3966,8 +3627,6 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
         }
     }
 
-    // Slow elements: overwrite the geometry bytes in place when they fit and
-    // schedule a uniform/texture/pipeline refresh.
     if (m_primSlow[span.firstPrim] != SlowNone) {
         SlowElement &e = m_slowElems[m_primSlow[span.firstPrim]];
         if (!e.node)
@@ -3977,7 +3636,7 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
         if (!slowTopology(g->drawingMode(), &topology))
             return false;
         if (slowShaderFor(e.node->activeMaterial()) != e.shader)
-            return false; // material type changed
+            return false;
         const quint32 vbytes = quint32(g->vertexCount()) * quint32(g->sizeOfVertex());
         const quint32 ibytes = quint32(g->indexCount())
                 * (g->indexType() == QSGGeometry::UnsignedIntType ? 4 : 2);
@@ -3999,17 +3658,8 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
         return true;
     }
 
-    // Recompute the absolute transform (needed for SDF parameters). The
-    // stored floats are column-major, matching QMatrix4x4's internal layout.
-    QMatrix4x4 localFromState;
-    memcpy(localFromState.data(), state.xform, 16 * sizeof(float));
-    const QMatrix4x4 abs = m_roots[state.rootIndex].abs * localFromState;
+    const QMatrix4x4 abs = m_roots[state.rootIndex].abs * xformMatrix(state.xform);
 
-    // The builder appends the gradient stops of every record it produces.
-    // A patch that keeps the stop count rewrites the record's existing stops
-    // in place instead (most patches change geometry, not stops) and drops
-    // the appended copy; failed patches leave the copy as waste for the
-    // compaction check, the walk reclassifying the node appends anew.
     const size_t gradientMark = m_gradientStopData.size();
     const DirtyRange gradientDirtyBefore = m_dirtyGradientWords;
     auto gradientWasteOnFailure = qScopeGuard([this, gradientMark] {
@@ -4022,9 +3672,6 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     const quint32 capacity = qMax(span.capacity, span.primCount);
     if (quint32(built.size()) != span.primCount
             && quint32(built.size()) > capacity) {
-        // Count changes for this node exceed its slack (or it has none yet):
-        // remember it so the upcoming rebuild allocates slack, making
-        // subsequent count changes cheap in-place patches.
         m_slackNodes.insert(gn);
         qCDebug(lcGpuRenderer, "patch fail %p: prim count %d -> %d (capacity %d)",
                 (void *) gn, int(span.primCount), int(built.size()), int(capacity));
@@ -4039,19 +3686,16 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
         const BuiltPrim &bp = built[i];
         const quint32 subpixelKind = quint32(MaterialKind::SdfTextSubpixel);
         if ((bp.prim.kindTex == subpixelKind) != ((m_prims[p].kindTex & 0xffu) == subpixelKind))
-            return false; // changing blend pipelines requires rebuilding the runs
+            return false;
         if (!(bp.tex == m_primTex[p]) || bp.tex.source != m_primTex[p].source) {
             if (bp.tex.source && bp.tex.source == m_primTex[p].source
                     && bp.tex.sampler == m_primTex[p].sampler) {
-                // Same logical texture with a new backing store (glyph atlas
-                // or layer resize): retarget the set entries; the slot bits
-                // and refcounts stand.
                 retargetTextureEntries(bp.tex.source, bp.tex.texture);
                 m_primTex[p] = bp.tex;
             } else {
                 qCDebug(lcGpuRenderer, "patch fail %p: texture %p -> %p", (void *) gn,
                         (void *) m_primTex[p].texture, (void *) bp.tex.texture);
-                return false; // texture change invalidates set/slot assignment
+                return false;
             }
         }
         if (quint8(bp.baseOpaque && state.opacity > 0.999f) != m_primIsOpaque[p])
@@ -4060,13 +3704,12 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
         if (bp.arenaTopology != ref.topology
                 || bp.arenaVertexCount != ref.vertexCount
                 || bp.arenaIndexCount != ref.indexCount) {
-            return false; // arena allocation changed shape
+            return false;
         }
 
         if (bp.arenaTopology != ArenaTopology::None) {
             if (bp.arenaFamily != ref.family)
                 return false;
-            // Overwrite the arena bytes in place.
             const quint32 stride = arenaStrideFor(ref.family);
             const size_t vbytes = size_t(bp.arenaVertexCount) * stride;
             const size_t vOfs = size_t(ref.firstVertex) * stride;
@@ -4074,8 +3717,7 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
             if (vbytes > 0)
                 m_dirtyArenaVerts.add(quint32(vOfs), quint32(vOfs + vbytes - 1));
             if (bp.arenaIndexCount > 0) {
-                const quint32 isize = arenaIndexFormatFor(ref.family)
-                                == QRhiCommandBuffer::IndexUInt32 ? 4 : 2;
+                const quint32 isize = arenaIndexBytes(arenaIndexFormatFor(ref.family));
                 if (bp.arenaIndexNarrowing) {
                     const quint32 *isrc = static_cast<const quint32 *>(bp.arenaIndexData);
                     quint16 *idst = reinterpret_cast<quint16 *>(
@@ -4122,8 +3764,6 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
         m_dirtyPrims.add(p);
     }
 
-    // Shrank within slack: degenerate the now-unused records (zero rect
-    // draws no fragments; texture/slot bits stay valid for future growth).
     for (quint32 i = quint32(built.size()); i < span.primCount; ++i) {
         const quint32 p = span.firstPrim + i;
         PrimRecord &prim = m_prims[p];
@@ -4141,7 +3781,6 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     if (keepsNewStops) {
         m_gradientWasteWords += droppedNewStopWords;
     } else if (m_gradientStopData.size() != gradientMark) {
-        // Every record kept its old stops: the appended copy goes.
         m_gradientStopData.resize(gradientMark);
         m_dirtyGradientWords = gradientDirtyBefore;
     }
@@ -4151,7 +3790,6 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     return true;
 }
 
-// A transform animating a single flat quad only needs to write its matrix.
 bool Renderer::patchFlatQuadTransform(QSGTransformNode *transform, const QMatrix4x4 &parentMatrix,
                                       float opacity)
 {
@@ -4159,8 +3797,6 @@ bool Renderer::patchFlatQuadTransform(QSGTransformNode *transform, const QMatrix
     if (!leaf)
         return false;
 
-    // Read the current span: geometry patches can change its material kind
-    // in place, and a structural walk can recycle its state slot.
     const auto it = m_nodeToPrim.constFind(leaf);
     if (it == m_nodeToPrim.cend() || it->primCount != 1
             || (m_prims[it->firstPrim].kindTex & 0xffu) != quint32(MaterialKind::FlatColor)
@@ -4179,9 +3815,6 @@ bool Renderer::patchFlatQuadTransform(QSGTransformNode *transform, const QMatrix
 
 void Renderer::applyIncrementalUpdates(QRhiResourceUpdateBatch *rub)
 {
-    // Patch failures fall back to the structural walk: it reclassifies the
-    // failing nodes (still marked dirty) and re-compares every state record,
-    // covering the unprocessed remainder of both dirty sets.
     for (QSGGeometryNode *gn : std::as_const(m_dirtyPrimNodes)) {
         if (!patchGeometryNode(gn, rub)) {
             qCDebug(lcGpuRenderer, "in-loop structural update: geometry patch failed for %p mat %p",
@@ -4191,12 +3824,6 @@ void Renderer::applyIncrementalUpdates(QRhiResourceUpdateBatch *rub)
         }
     }
 
-    // Siblings dirtied in the same frame (every delegate of an animated
-    // Repeater, say) share their parent's inherited state; memoizing it
-    // turns N ancestor-chain walks into one. Nothing the walk reads
-    // changes inside this loop, so the memo stays valid throughout.
-    // Notification order keeps siblings adjacent, so the last parent's state
-    // is kept at hand; others are only hashed when parents interleave.
     struct Inherited {
         QMatrix4x4 local;
         float opacity;
@@ -4224,7 +3851,7 @@ void Renderer::applyIncrementalUpdates(QRhiResourceUpdateBatch *rub)
             haveLast = true;
         }
         if (!last.reachable)
-            continue; // detached; a structural change will follow
+            continue;
         const QMatrix4x4 &local = last.local;
         const float opacity = last.opacity;
 
@@ -4259,8 +3886,6 @@ void Renderer::applyIncrementalUpdates(QRhiResourceUpdateBatch *rub)
     m_dirtyPrimNodes.clear();
 }
 
-// Grows-only buffer management; a growth invalidates previous contents so
-// callers must schedule a full upload afterwards.
 static bool ensureBufferCapacity(QRhi *rhi, QRhiBuffer *&buf, QRhiBuffer::Type type,
                                  QRhiBuffer::UsageFlags usage, quint32 neededSize, bool &changed)
 {
@@ -4271,8 +3896,6 @@ static bool ensureBufferCapacity(QRhi *rhi, QRhiBuffer *&buf, QRhiBuffer::Type t
     quint64 newSize = qMax(currentSize, 256u);
     while (newSize < neededSize)
         newSize += newSize / 2 + 64;
-    // A runtime storage buffer binding spans the whole allocation and its
-    // range must be a multiple of four bytes.
     const quint64 sizeMask = usage.testFlag(QRhiBuffer::StorageBuffer) ? 3 : 0;
     constexpr quint64 maxSize = std::numeric_limits<quint32>::max();
     if (newSize > (maxSize & ~sizeMask))
@@ -4289,7 +3912,6 @@ static bool ensureBufferCapacity(QRhi *rhi, QRhiBuffer *&buf, QRhiBuffer::Type t
     else
         buf->setSize(size);
     if (!buf->create()) {
-        // Keep the binding's resource identity, but force the next call to retry.
         buf->setSize(0);
         qCWarning(lcGpuRenderer, "Failed to create GPU renderer buffer of %u bytes", size);
         return false;
@@ -4298,8 +3920,6 @@ static bool ensureBufferCapacity(QRhi *rhi, QRhiBuffer *&buf, QRhiBuffer::Type t
     return true;
 }
 
-// Only the active culling scene is exposed to compute. A shared writable
-// table containing other layers' outputs would introduce false dependencies.
 static void ensureBindlessCullPipeline(SharedState *shared)
 {
     if (!shared->bindlessLayout || shared->bindlessCullAttempted)
@@ -4337,12 +3957,6 @@ static void ensureBindlessCullPipeline(SharedState *shared)
 bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
 {
     const bool gles = usesGlesRecords(m_rhi);
-    // Decide up front whether culling engages so its buffers, SRBs and
-    // pipelines are only created when a scene actually crosses the
-    // threshold; small scenes and typical layers never pay for them.
-    // Quad prim counts only change with a rebuild or structural update, so
-    // flips happen on frames that upload the whole order buffer and can
-    // swap the SRBs' order-buffer binding safely.
     if (m_cullEnabled && (m_fullUploadPending || m_drawListUploadPending)) {
         quint32 remaining = m_cullThreshold;
         bool active = false;
@@ -4359,7 +3973,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
             m_cullActive = active;
             if (m_shared->cullTableOwner == this)
                 m_shared->cullTableOwner = nullptr;
-            m_textureSetSrbsDirty = true; // binding 4 swaps order buffers
+            m_textureSetSrbsDirty = true;
         }
         if (!m_cullActive) {
             m_hasCullableRuns = false;
@@ -4370,12 +3984,10 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     const quint32 primBytes = quint32(m_prims.size() * sizeof(PrimRecord));
     const quint32 stateBytes = quint32(m_states.size() * sizeof(NodeStateRecord));
     const quint32 orderBytes = quint32(m_order.size() * sizeof(quint32));
-    // The bindless shader reads four packed order indices per uvec4.
     const quint32 orderBufferBytes = m_shared->bindlessLayout ? ((orderBytes + 15u) & ~15u) : orderBytes;
     const quint32 clipBytes = quint32(m_resolvedClips.size() * sizeof(ResolvedClip));
     const quint32 rootBytes = quint32(m_roots.size() * 16 * sizeof(float));
 
-    // No scene-buffer uploads are queued until all allocations succeed.
     auto resetOnFailure = qScopeGuard([this] { releaseCachedResources(); });
     bool srbInvalid = false;
     const auto ensureStorage = [&](QRhiBuffer *&buf, quint32 size) {
@@ -4412,7 +4024,6 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         ensureBindlessCullPipeline(m_shared);
         const quint32 indirectBytes =
                 quint32(qMax<size_t>(1, m_runs.size())) * sizeof(QRhiIndirectDrawCommand);
-        // Worst case one chunk per run plus one per 256 order slots.
         const quint32 chunkBytes = (quint32(m_runs.size()) + orderBytes / 1024 + 1) * 4;
         if (!ensureStorage(m_culledOrderBuf, orderBufferBytes)
                 || !ensureBufferCapacity(m_rhi, m_indirectBuf, QRhiBuffer::Static,
@@ -4434,7 +4045,6 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
                                      QRhiBuffer::UniformBuffer, 80, srbInvalid)) {
         return false;
     }
-    // Plain vertex/index inputs do not need placeholder buffers for empty arenas.
     const auto ensureDrawBuffer = [&](QRhiBuffer *&buf, QRhiBuffer::UsageFlag usage, size_t size) {
         return size == 0 || ensureBufferCapacity(m_rhi, buf, QRhiBuffer::Static, usage,
                                                  quint32(size), m_fullUploadPending);
@@ -4477,7 +4087,6 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         m_shared->dummyTexture = newDummyTexture.release();
     }
 
-    // Any pending glyph cache texture updates accumulated during preprocess.
     if (QRhiResourceUpdateBatch *glyphBatch = m_context->maybeGlyphCacheResourceUpdates()) {
         rub->merge(glyphBatch);
         m_context->resetGlyphCacheResources();
@@ -4490,8 +4099,6 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
                                     m_gradientStopData.data());
         }
     } else if (!m_gradientStopData.empty()) {
-        // Stops a patch appended and then dropped again can leave ranges
-        // reaching past the end.
         m_dirtyGradientWords.forEachRange([&](quint32 first, quint32 last) {
             rub->uploadStaticBuffer(m_gradientBuf, first * 4, (last - first + 1) * 4,
                                     m_gradientStopData.data() + first);
@@ -4509,6 +4116,10 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         uploadRecordChanges(rub, records->roots.get(), nullptr, std::as_bytes(std::span(m_rootMatrixData)),
                             16 * sizeof(float), m_dirtyRoots, m_fullUploadPending);
     }
+    const auto uploadBytes = [rub](QRhiBuffer *buf, const std::vector<quint8> &bytes) {
+        if (!bytes.empty())
+            rub->uploadStaticBuffer(buf, 0, quint32(bytes.size()), bytes.data());
+    };
     if (m_fullUploadPending) {
         if (!records) {
             rub->uploadStaticBuffer(m_primBuf, 0, primBytes, m_prims.data());
@@ -4518,30 +4129,16 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         rub->uploadStaticBuffer(m_clipBuf, 0, clipBytes, m_resolvedClips.data());
         if (!gles)
             rub->uploadStaticBuffer(m_rootBuf, 0, rootBytes, m_rootMatrixData.data());
-        if (!m_arenaVertexData.empty()) {
-            rub->uploadStaticBuffer(m_arenaVbuf, 0, quint32(m_arenaVertexData.size()),
-                                    m_arenaVertexData.data());
-        }
-        if (!m_arenaIndexData.empty()) {
-            rub->uploadStaticBuffer(m_arenaIbuf, 0, quint32(m_arenaIndexData.size()),
-                                    m_arenaIndexData.data());
-        }
-        if (!m_slowVertexData.empty()) {
-            rub->uploadStaticBuffer(m_slowVbuf, 0, quint32(m_slowVertexData.size()),
-                                    m_slowVertexData.data());
-        }
-        if (!m_slowIndexData.empty()) {
-            rub->uploadStaticBuffer(m_slowIbuf, 0, quint32(m_slowIndexData.size()),
-                                    m_slowIndexData.data());
-        }
+        uploadBytes(m_arenaVbuf, m_arenaVertexData);
+        uploadBytes(m_arenaIbuf, m_arenaIndexData);
+        uploadBytes(m_slowVbuf, m_slowVertexData);
+        uploadBytes(m_slowIbuf, m_slowIndexData);
 
         m_fullUploadPending = false;
         m_clipsNeedResolveUpload = false;
     } else {
         if (m_drawListUploadPending && orderBytes > 0)
             rub->uploadStaticBuffer(m_orderBuf, 0, orderBytes, m_order.data());
-        // One upload per dirty range: element offset and count scaled by the
-        // element size (1 for the byte-granular arenas).
         const auto uploadRanges = [rub](DirtyRange &ranges, QRhiBuffer *buf, quint32 elementSize,
                                         const void *data, size_t elementCount) {
             if (!ranges.isValid() || elementCount == 0)
@@ -4577,16 +4174,8 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     m_drawListUploadPending = false;
 
     if (uploadDrawList) {
-        if (!m_arenaIndirectData.empty()) {
-            rub->uploadStaticBuffer(m_arenaIndirectBuf, 0,
-                                    quint32(m_arenaIndirectData.size()),
-                                    m_arenaIndirectData.data());
-        }
+        uploadBytes(m_arenaIndirectBuf, m_arenaIndirectData);
         if (m_cullEnabled && m_cullActive) {
-            // Run table for the culling passes: base, count, chunk count
-            // (0 for runs that are not culled), first global chunk index.
-            // Only quad fast runs are culled; slow and arena draws read the
-            // CPU-side order and are untouched by the compute passes.
             using CullRun = std::array<quint32, 4>;
             static_assert(sizeof(CullRun) == 16);
             QVarLengthArray<CullRun, 64> runTable(qsizetype(m_runs.size()));
@@ -4615,8 +4204,6 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     m_dirtySlowVerts.reset();
     m_dirtySlowIndices.reset();
 
-    // The projection can change on resize without any node being dirtied;
-    // 80 bytes per frame is noise. pixelSize feeds the smooth-AA extrusion.
     struct {
         float projection[16];
         float pixelSize[2];
@@ -4627,10 +4214,6 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     viewData.pixelSize[0] = vpr.width() > 0 ? 2.0f / float(vpr.width()) : 0.0f;
     viewData.pixelSize[1] = vpr.height() > 0 ? 2.0f / float(vpr.height()) : 0.0f;
     viewData.pad[0] = viewData.pad[1] = 0.0f;
-    // The projection only changes on resize; skipping the no-op update
-    // matters for layer-heavy scenes, where every layer's renderer would
-    // otherwise pay a per-pass dynamic-buffer update (buffer growth resets
-    // the cache since a new buffer starts undefined).
     static_assert(sizeof(viewData) == sizeof(m_viewDataCache));
     const bool viewChanged = srbInvalid || !m_viewDataCacheValid
             || memcmp(&viewData, m_viewDataCache, sizeof(viewData)) != 0;
@@ -4665,8 +4248,6 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         }
     }
 
-    // The culling SRBs must exist before the texture-set SRBs pick which
-    // order buffer to bind, so a creation failure can fall back cleanly.
     m_tileSrbDirty |= srbInvalid;
 
     if (m_cullEnabled && m_cullActive && !m_shared->cullTable && (srbInvalid || !m_cullFlagsSrb)) {
@@ -4676,8 +4257,6 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
             m_cullScatterSrb = m_rhi->newShaderResourceBindings();
         }
         const auto stage = QRhiShaderResourceBinding::ComputeStage;
-        // Scratch and chunk totals are written and read in the same compute pass.
-        // All three SRBs must agree on the access for each shared buffer.
         m_cullFlagsSrb->setBindings({
             QRhiShaderResourceBinding::uniformBuffer(0, stage, m_cullUbuf),
             QRhiShaderResourceBinding::bufferLoad(1, stage, m_primBuf),
@@ -4705,12 +4284,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         if (!m_cullFlagsSrb->create() || !m_cullScanSrb->create()
                 || !m_cullScatterSrb->create()) {
             qCWarning(lcGpuRenderer, "Failed to create culling shader resource bindings");
-            delete m_cullFlagsSrb;
-            m_cullFlagsSrb = nullptr;
-            delete m_cullScanSrb;
-            m_cullScanSrb = nullptr;
-            delete m_cullScatterSrb;
-            m_cullScatterSrb = nullptr;
+            deleteAndNull(m_cullFlagsSrb, m_cullScanSrb, m_cullScatterSrb);
             m_cullEnabled = false;
             m_textureSetSrbsDirty = true;
         }
@@ -4776,8 +4350,6 @@ bool Renderer::updateBindlessPage(TextureSet &set, bool buffersChanged)
             && page.table->uploadedSamplers == m_shared->bindlessSamplers.size())
         return true;
 
-    // A sampled render target may be another layer's color attachment. QRhi
-    // tracks the entire texture array at bind time, including unused indices.
     const Renderer *owner = std::any_of(set.entries.cbegin(), set.entries.cend(), [](const TexRef &entry) {
         return entry.texture && entry.texture->flags().testFlag(QRhiTexture::RenderTarget);
     }) ? this : nullptr;
@@ -4787,8 +4359,6 @@ bool Renderer::updateBindlessPage(TextureSet &set, bool buffersChanged)
         releaseTextureSet(set);
     const bool assigned = !page.table;
     if (assigned) {
-        // Reserve only what a new scene needs. Leave room for further growth
-        // when an existing scene outgrows its range.
         const int width = count > previousWidth ? qMax(count, qMin(texturesPerPage, previousWidth * 2))
                                                  : count;
         const auto reserve = [&](GraphicsTable *table) {
@@ -4825,7 +4395,6 @@ bool Renderer::updateBindlessPage(TextureSet &set, bool buffersChanged)
     }
 
     if (assigned || buffersChanged) {
-        // Descriptor order matches sceneData() in scenebuffers.glsl.
         if (!updateSceneBuffers(set.srb, page.sceneIndex, m_viewUbuf, {{
                 { m_primBuf }, { m_stateBuf },
                 { m_cullEnabled && m_cullActive ? m_culledOrderBuf : m_orderBuf },
@@ -4835,8 +4404,6 @@ bool Renderer::updateBindlessPage(TextureSet &set, bool buffersChanged)
             return false;
         }
     }
-    // A new range can be uploaded in order without building a dirty-slot set.
-    // Keep it dirty if a descriptor update fails before the upload completes.
     auto retryNewRange = qScopeGuard([&] {
         if (assigned) {
             page.dirtySlots.reserve(count);
@@ -4909,7 +4476,6 @@ bool Renderer::updateTextureSet(TextureSet &set, bool buffersChanged)
         dummySampler = s;
     }
     for (quint32 i = 0; i < shaderTextureCount; ++i) {
-        // Entries released by freed spans are null until reused.
         if (int(i) < set.entries.size() && set.entries[i].texture) {
             texSamplers.append({ set.entries[i].texture, set.entries[i].sampler });
         } else {
@@ -4961,10 +4527,6 @@ bool Renderer::updateTextureSet(TextureSet &set, bool buffersChanged)
 
 bool Renderer::ensurePipelines()
 {
-    // The culling compute pipelines do not depend on the render pass
-    // descriptor, so they live outside the recreation check below. They are
-    // shared: compute pipelines only need a layout-compatible SRB, and all
-    // renderers build identical culling SRB layouts.
     if (m_cullEnabled && m_cullActive && !m_shared->cullFlagsPipeline && m_cullFlagsSrb) {
         if (!m_shared->cullFlagsCs.isValid()) {
             m_shared->cullFlagsCs = QSGMaterialShaderPrivate::loadShader(
@@ -4992,21 +4554,16 @@ bool Renderer::ensurePipelines()
         }
         if (!m_shared->cullFlagsPipeline || !m_shared->cullScanPipeline || !m_shared->cullScatterPipeline) {
             qCWarning(lcGpuRenderer, "Failed to create culling compute pipelines");
-            delete m_shared->cullFlagsPipeline;
-            m_shared->cullFlagsPipeline = nullptr;
-            delete m_shared->cullScanPipeline;
-            m_shared->cullScanPipeline = nullptr;
-            delete m_shared->cullScatterPipeline;
-            m_shared->cullScatterPipeline = nullptr;
+            deleteAndNull(m_shared->cullFlagsPipeline, m_shared->cullScanPipeline,
+                          m_shared->cullScatterPipeline);
             m_cullEnabled = false;
-            m_textureSetSrbsDirty = true; // rebind the CPU-side order buffer
+            m_textureSetSrbsDirty = true;
         }
     }
 
     const QSGRenderTarget &rt(renderTarget());
     const int sampleCount = rt.rt->sampleCount();
     if (m_sharedGeneration != m_shared->generation) {
-        // The shared caches were cleared; drop the non-owning pointers.
         m_opaquePipeline = nullptr;
         m_alphaPipeline = nullptr;
         memset(m_arenaPipelines, 0, sizeof(m_arenaPipelines));
@@ -5026,10 +4583,7 @@ bool Renderer::ensurePipelines()
     }
 
     if (startup) {
-        bool deferTextureBackend = m_rhi->backend() == QRhi::Vulkan;
-#ifdef Q_OS_WIN
-        deferTextureBackend = deferTextureBackend || m_rhi->backend() == QRhi::OpenGLES2;
-#endif
+        const bool deferTextureBackend = m_rhi->backend() == QRhi::Vulkan;
         const auto targetType = rt.rt->resourceType();
         const bool deferForTarget = targetType == QRhiResource::SwapChainRenderTarget
                 || (deferTextureBackend && texturePipelineDeferralRequested()
@@ -5065,8 +4619,7 @@ bool Renderer::ensurePipelines()
                     slot = nullptr;
                     const unsigned bit = 1u << i;
                     if (regular & bit) {
-                        slot = builder.quad(i % 2 == 0, i >= 2, false,
-                                            startup->simpleGlFill && !(subpixelFallback & bit));
+                        slot = builder.quad(i % 2 == 0, i >= 2);
                         if (!slot)
                             return false;
                     }
@@ -5182,8 +4735,7 @@ bool Renderer::ensurePipelines()
                     pipeline->setTargetBlends({blend});
                 }
                 pipeline->setVertexInputLayout(layout);
-                pipeline->setShaderStages({{QRhiShaderStage::Vertex, vertex},
-                                           {QRhiShaderStage::Fragment, fragment}});
+                setPipelineShaders(pipeline.get(), vertex, fragment);
                 pipeline->setShaderResourceBindings(m_srb);
                 pipeline->setRenderPassDescriptor(rt.rpDesc);
                 if (!pipeline->create()) {
@@ -5214,9 +4766,6 @@ bool Renderer::ensurePipelines()
     return true;
 }
 
-// Everything that must happen before any pass begins: scene updates,
-// buffer/SRB/pipeline maintenance and uploads into the frame's resource
-// update batch. Sets m_sceneReady for the recording stages.
 bool Renderer::prepareFrame(QRhiResourceUpdateBatch *rub)
 {
     QElapsedTimer timer;
@@ -5224,10 +4773,6 @@ bool Renderer::prepareFrame(QRhiResourceUpdateBatch *rub)
     if (logFrames)
         timer.start();
 
-    // flags() is not change-notified, so a render node switching
-    // DepthAwareRendering on or off is caught here. Only checked without a
-    // pending structural update: removed render nodes may still be listed in
-    // m_slowElems until then, and the walk re-evaluates it anyway.
     if (!m_needsFullRebuild && !m_needsStructuralUpdate
             && (m_noOpaquePass || !m_slowElems.empty())
             && hasDepthUnawareRenderNode() != m_noOpaquePass) {
@@ -5241,13 +4786,9 @@ bool Renderer::prepareFrame(QRhiResourceUpdateBatch *rub)
     else if (!m_dirtyStateRoots.empty() || !m_dirtyPrimNodes.isEmpty())
         applyIncrementalUpdates(rub);
 
-    // Glyph caches that grew this frame: re-patch the nodes drawing from
-    // them before any record or SRB is uploaded.
     if (refreshGlyphCacheTextureEntries())
         applyIncrementalUpdates(rub);
 
-    // A backing texture change can merge previously independent bindings,
-    // for example when a standalone layer moves into the shared atlas.
     if (m_textureSetSrbsDirty && m_rhi->backend() == QRhi::OpenGLES2) {
         const bool samplerConflict = std::any_of(m_textureSets.cbegin(), m_textureSets.cend(),
                                                 [](const TextureSet &set) {
@@ -5259,9 +4800,7 @@ bool Renderer::prepareFrame(QRhiResourceUpdateBatch *rub)
             rebuildScene(rub);
     }
 
-    if (m_runClipsStale || (m_dirtyPrims.isValid()
-                          && ((glesCompactRequested() && usesGlesRecords(m_rhi))
-                              || desktopGlSimpleFillRequested(m_rhi))))
+    if (m_runClipsStale || (m_dirtyPrims.isValid() && glesCompactRequested() && usesGlesRecords(m_rhi)))
         classifyRunClips();
 
     const qint64 tPatch = logFrames ? timer.nsecsElapsed() : 0;
@@ -5277,16 +4816,6 @@ bool Renderer::prepareFrame(QRhiResourceUpdateBatch *rub)
     return m_sceneReady;
 }
 
-// One indirect command buffer per arena span, built from the same uploaded
-// command data the plain multi-draw path reads. A built buffer keeps its
-// commands, so it is rebuilt only after that data or the arena buffers it
-// references were uploaded again; on Metal each build is a compute encoder
-// of its own, which a static scene should not pay every frame. Pending
-// resource updates are flushed first: the build dispatches an encode kernel
-// that reads the source buffer at this point in the command stream, so this
-// frame's command upload must have executed by then. A creation failure
-// turns the ICB path off for good; the spans then draw through the plain
-// drawIndirect calls as before.
 void Renderer::buildArenaSpanIcbs(QRhiCommandBuffer *cb, QRhiResourceUpdateBatch **rub)
 {
     if (!m_arenaIcbEnabled || !m_sceneReady || m_tiledThisFrame || m_arenaSpans.empty())
@@ -5346,17 +4875,6 @@ void Renderer::buildArenaSpanIcbs(QRhiCommandBuffer *cb, QRhiResourceUpdateBatch
     }
 }
 
-// Tiled evaluation spike: bins every paint-order prim's scene-space AABB
-// into a ~16-device-pixel tile grid on the CPU, uploads per-tile prim lists
-// plus per-state inverse transforms, and recordDraws replaces every run
-// with ONE fullscreen-triangle draw whose fragment shader walks the tile
-// list front to back, compositing in a register with a single blended
-// write (tileeval.frag). CPU binning is deliberate: it isolates the fine
-// stage's cost (register compositing + early-out vs per-prim rasterization
-// and ROP blending) before any GPU binning is built. Returns false (frame
-// renders through the normal path) for any content the walker does not
-// evaluate: non-quad prims, slow elements, kinds beyond FlatColor and
-// RoundedRect, clips, layers, MSAA.
 bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
 {
     const QSGRenderTarget &rt = renderTarget();
@@ -5379,11 +4897,6 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
         }
     }
 
-    // The visible scene rect from the inverse native-NDC projection (same
-    // convention as resolveClips); it sizes the tile grid and the covering
-    // triangle, which is specified in scene space and drawn through the
-    // shared corrected projection so render-target Y conventions are
-    // handled like any other content on every backend.
     const QMatrix4x4 invProj = projectionMatrixWithNativeNDC(0).inverted();
     const QVector4D sceneA = invProj * QVector4D(-1, -1, 0, 1);
     const QVector4D sceneB = invProj * QVector4D(1, 1, 0, 1);
@@ -5403,9 +4916,6 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
     if (tileCount > (1u << 20))
         return false;
 
-    // Bin: two passes (counts, then a cursor fill) so the entries land
-    // contiguously per tile, in paint order (the walker iterates each list
-    // backwards for front-to-back with early-out).
     struct Binned { int x0, y0, x1, y1; quint32 prim; };
     std::vector<Binned> binned;
     binned.reserve(m_paintOrder.size());
@@ -5413,7 +4923,7 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
     for (quint32 p : m_paintOrder) {
         const PrimRecord &pr = m_prims[p];
         if (pr.rect[2] <= 0.0f || pr.rect[3] <= 0.0f)
-            continue; // degenerate (slack placeholders)
+            continue;
         const NodeStateRecord &st = m_states[pr.stateIndex];
         if (st.rootIndex >= m_roots.size())
             continue;
@@ -5427,7 +4937,7 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
                                                pr.rect[3] + 2.0f * margin));
         if (sceneR.right() < minX || sceneR.left() > maxX
                 || sceneR.bottom() < minY || sceneR.top() > maxY) {
-            continue; // offscreen: culled by construction
+            continue;
         }
         Binned b;
         b.x0 = qBound(0, int((sceneR.left() - minX) / tileScene), tilesX - 1);
@@ -5461,7 +4971,6 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
         }
     }
 
-    // Inverse scene transforms per state, rows 0/1/3 like ResolvedClip.
     m_tileInvData.resize(qMax<size_t>(m_states.size(), 1) * 48);
     float *invOut = reinterpret_cast<float *>(m_tileInvData.data());
     for (size_t s = 0; s < m_states.size(); ++s) {
@@ -5503,8 +5012,6 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
         float counts[4];
     } tu;
     memcpy(tu.projection, projectionMatrix(0).constData(), 16 * sizeof(float));
-    // Oversized triangle covering the visible scene rect, in scene space;
-    // the shared projection handles every backend's Y convention.
     const float triX[3] = { minX, minX + 2.0f * sceneW, minX };
     const float triY[3] = { minY, minY, minY + 2.0f * sceneH };
     for (int i = 0; i < 3; ++i) {
@@ -5554,15 +5061,10 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
         if (!m_tileVs.isValid() || !m_tileFs.isValid())
             return false;
         QRhiGraphicsPipeline *ps = m_rhi->newGraphicsPipeline();
-        ps->setShaderStages({
-            { QRhiShaderStage::Vertex, m_tileVs },
-            { QRhiShaderStage::Fragment, m_tileFs }
-        });
+        setPipelineShaders(ps, m_tileVs, m_tileFs);
         ps->setVertexInputLayout(QRhiVertexInputLayout());
         ps->setTopology(QRhiGraphicsPipeline::Triangles);
-        ps->setShaderResourceBindings(m_tileSrb);
-        ps->setRenderPassDescriptor(rt.rpDesc);
-        ps->setSampleCount(rt.rt->sampleCount());
+        setPipelineTarget(ps, m_tileSrb, rt);
         ps->setDepthTest(false);
         ps->setDepthWrite(false);
         QRhiGraphicsPipeline::TargetBlend blend;
@@ -5583,12 +5085,6 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
     return true;
 }
 
-// Culling runs in a compute pass ahead of the render pass: pass A
-// flags visible prims per 256-prim chunk, pass B scans chunk totals
-// into bases and writes the indirect draw commands, pass C scatters
-// the visible indices in paint order. The resource update batch moves
-// to the compute pass so uploads land before the shaders read them;
-// the returned batch is null in that case.
 QRhiResourceUpdateBatch *Renderer::recordCullPass(QRhiCommandBuffer *cb,
                                                   QRhiResourceUpdateBatch *rub)
 {
@@ -5623,7 +5119,7 @@ QRhiResourceUpdateBatch *Renderer::recordCullPass(QRhiCommandBuffer *cb,
         cb->setComputePipeline(m_shared->bindlessCullPipeline);
         cb->setShaderResources(table);
         for (quint32 phase = 0; phase < 3; ++phase) {
-            const quint32 args[] = { phase, 0 }; // one scene at index zero
+            const quint32 args[] = { phase, 0 };
             cb->setPushConstants(0, sizeof(args), args);
             cb->dispatch(phase == 1 ? 1 : int(m_cullChunkCount), 1, 1);
         }
@@ -5647,7 +5143,6 @@ void Renderer::bindTextureSet(QRhiCommandBuffer *cb, const Run &run,
                               QRhiGraphicsPipeline *pipeline, DrawBindings &bound)
 {
     const TextureSet &set = m_textureSets[run.setIndex];
-    // A pipeline change may invalidate native root arguments or slot mappings.
     if (bound.pipeline != pipeline || bound.srb != set.srb) {
         cb->setShaderResources(set.srb);
         bound.pipeline = pipeline;
@@ -5663,9 +5158,6 @@ void Renderer::bindTextureSet(QRhiCommandBuffer *cb, const Run &run,
     }
 }
 
-// Whether any texture set entry or slow element binding references the
-// texture; the layer atlas uses this to detect member scenes that sample
-// the atlas itself (feedback), which must not join the shared pass.
 bool Renderer::usesRhiTexture(QRhiTexture *texture) const
 {
     for (const TextureSet &set : m_textureSets) {
@@ -5694,16 +5186,11 @@ bool Renderer::usesRhiTexture(QRhiTexture *texture) const
 
 void Renderer::render()
 {
-    // Gracefully handle the lack of a render target - some autotests may rely
-    // on this in odd cases.
     if (!renderTarget().rt)
         return;
 
     const QSGRenderTarget &rt(renderTarget());
 
-    // Layers queued for the shared atlas pass render first; this also
-    // orders nested layers, because an unatlased parent layer reaches this
-    // point (through its own grab) before recording its own pass.
     if (m_shared->layerAtlas)
         m_shared->layerAtlas->flush(rt.cb);
 
@@ -5755,9 +5242,6 @@ void Renderer::render()
     }
 }
 
-// Records the display list into an already-begun render pass. The pass
-// setup (target, clear, viewport placement) belongs to the caller, which
-// is the window/layer render() today and the layer atlas pass later.
 void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, DrawBindings &bound)
 {
     const bool gles = usesGlesOrderBuffer(m_orderBuf);
@@ -5771,10 +5255,6 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
         return;
     }
 
-    // The viewport persists across pipeline switches (which also reset the
-    // scissor of pipelines without UsesScissor), so the instanced runs set
-    // it once per call. Slow runs set their own and render nodes may change
-    // it, as they may the vertex inputs; the arena's are bound again after.
     bool viewportSet = false;
     const QRhiBuffer *boundArenaInstanceBuf = nullptr;
     int boundArenaIndexFormat = -1;
@@ -5845,9 +5325,6 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
                 boundArenaInstanceBuf = m_arenaInstanceBuf;
                 boundArenaIndexFormat = int(indexFormat);
             }
-            // The record index rides on firstInstance (base-instance
-            // support is checked upfront). One multi-draw per span of
-            // same-indexedness elements; per-element draws otherwise.
             if (run.arenaSpanCount > 0) {
                 for (quint32 s = 0; s < run.arenaSpanCount; ++s) {
                     const quint32 spanIndex = run.firstArenaSpan + s;
@@ -5856,8 +5333,6 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
                             spanIndex < m_arenaSpanIcbs.size() ? m_arenaSpanIcbs[spanIndex]
                                                                : nullptr;
                     if (icb) {
-                        // Built outside the pass this frame; the default
-                        // command count replays exactly the built range.
                         cb->executeIndirect(icb);
                     } else if (span.indexed) {
                         cb->drawIndexedIndirect(m_arenaIndirectBuf, span.byteOffset,
@@ -5884,6 +5359,6 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
     }
 }
 
-} // namespace QSGGpuRenderer
+}
 
 QT_END_NAMESPACE
