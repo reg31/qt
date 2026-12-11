@@ -306,7 +306,11 @@ QShader loadGlesShader(GlesShader shader)
         glesSingleClipPack, glesSingleNoClipPack, glesCompactPack, glesCompactAlphaPack,
         glesCompactVertexPack
     };
-    return QShader::fromSerialized(QByteArray::fromBase64(packs[size_t(shader)].toByteArray()));
+    thread_local std::array<QShader, packs.size()> cache;
+    QShader &cached = cache[size_t(shader)];
+    if (!cached.isValid())
+        cached = QShader::fromSerialized(QByteArray::fromBase64(packs[size_t(shader)].toByteArray()));
+    return cached;
 #else
     Q_UNUSED(shader);
     return {};
@@ -842,12 +846,16 @@ void uploadRecordChanges(QRhiResourceUpdateBatch *rub, QRhiTexture *texture, QRh
     RecordUploads entries;
     const auto upload = [&](quint32 first, quint32 last) {
         const quint32 length = last - first + 1;
+        const qsizetype before = entries.size();
+        appendRecordUploads(entries, data, first, length, recordBytes);
         if (buffer) {
             const size_t offset = size_t(first) * recordBytes;
             const auto bytes = data.subspan(offset, size_t(length) * recordBytes);
-            rub->uploadStaticBuffer(buffer, quint32(offset), quint32(bytes.size()), bytes.data());
+            if (entries.size() == before + 1 && bytes.size() > QRhiBufferDataPrivate::SMALL_DATA_SIZE)
+                rub->uploadStaticBuffer(buffer, quint32(offset), entries.back().description().data());
+            else
+                rub->uploadStaticBuffer(buffer, quint32(offset), quint32(bytes.size()), bytes.data());
         }
-        appendRecordUploads(entries, data, first, length, recordBytes);
     };
     if (full)
         upload(0, quint32(count - 1));
