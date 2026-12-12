@@ -526,6 +526,7 @@ struct OpaqueInterior {
     bool pixelAligned = false;
     float start = 0;
     float size = 0;
+    bool operator==(const OpaqueInterior &) const = default;
 };
 #endif
 
@@ -1422,10 +1423,7 @@ static void initBindlessLayout(SharedState *shared)
 
 bool Renderer::isSupported(QRhi *rhi, QSGRendererInterface::RenderMode renderMode)
 {
-    if (!rhi)
-        return false;
-
-    if (renderMode != QSGRendererInterface::RenderMode2D)
+    if (!rhi || renderMode != QSGRendererInterface::RenderMode2D)
         return false;
 
     if (!rhi->isFeatureSupported(QRhi::Compute) || !rhi->isFeatureSupported(QRhi::Instancing))
@@ -1542,10 +1540,9 @@ Renderer::Renderer(QSGDefaultRenderContext *ctx, QSGRendererInterface::RenderMod
     m_arenaIcbEnabled = m_arenaMdiEnabled && qgetenv("QSG_GPU_MDI_ICB") != "0";
     m_curveUnified = qgetenv("QSG_GPU_CURVE_UNIFIED") != "0";
     const QByteArray tiledEnv = qgetenv("QSG_GPU_TILED");
-    m_tiledEnabled = (tiledEnv == "1" || tiledEnv == "2")
+    m_tiledEnabled = !gles && (tiledEnv == "1" || tiledEnv == "2")
             && m_rhi->resourceLimit(QRhi::MaxFragmentStorageBuffers) >= 6
             && storageBufferBindings > tileEntryBufferBinding;
-    m_tiledEnabled &= !gles;
     m_tiledAllowTextureTargets = tiledEnv == "2";
 
     logFeatures();
@@ -2125,11 +2122,72 @@ QSGMaterialShader *Renderer::slowShaderFor(QSGMaterial *material)
     return shader;
 }
 
+static bool staticColorMaterial(const QSGMaterial &material)
+{
+    return typeid(material) == typeid(QSGVertexColorMaterial) || typeid(material) == typeid(QSGFlatColorMaterial);
+}
+
+static bool inheritsClipDepth(const QSGGeometryNode *node, bool fixed = false);
+
+static quint32 clipDepthFlags(const QSGMaterial *material)
+{
+    return material->flags().toInt() & QSGMaterial::NoBatching;
+}
+
+static bool sameColorGroup(const QSGGeometryNode *a, const QSGGeometryNode *b)
+{
+    if (!a || b->parent() != a->parent() || a->opaqueMaterial() || b->opaqueMaterial())
+        return false;
+    const auto *x = a->activeMaterial();
+    const auto *y = b->activeMaterial();
+    const auto *g = a->geometry();
+    const auto *h = b->geometry();
+    return x && y && g && h && staticColorMaterial(*x) && typeid(*x) == typeid(*y)
+            && ((x->flags() ^ y->flags()) & ~QSGMaterial::NoBatching) == 0
+            && g->drawingMode() == h->drawingMode() && g->indexType() == h->indexType()
+            && g->attributes() == h->attributes() && g->attributeCount() == h->attributeCount()
+            && g->sizeOfVertex() == h->sizeOfVertex() && x->compare(y) == 0;
+}
+
+static bool appendColorGeometry(auto &draw, QSGGeometryNode *node, std::vector<quint8> &vertices)
+{
+    const auto *g = node->geometry();
+    const auto mode = g->drawingMode();
+    const bool strip = mode == QSGGeometry::DrawTriangleStrip;
+    if (g->indexCount() || draw.indexCount
+            || g->vertexCount() < 3 || draw.vertexCount < 3
+            || (!strip && (mode != QSGGeometry::DrawTriangles || g->vertexCount() % 3 || draw.vertexCount % 3)))
+        return false;
+    if (clipDepthFlags(node->activeMaterial()) || clipDepthFlags(draw.node->activeMaterial())
+            || !inheritsClipDepth(node, true))
+        return false;
+
+    const size_t stride = g->sizeOfVertex();
+    const auto *src = static_cast<const quint8 *>(g->vertexData());
+    const quint32 bridge = strip ? 2 : 0;
+    const size_t start = vertices.size();
+    const quint64 end = start + stride * (quint64(bridge) + g->vertexCount());
+    if (!stride || draw.vbOffset + quint64(draw.vertexCount) * stride != start
+            || end > std::min<size_t>(vertices.max_size(), std::numeric_limits<quint32>::max()))
+        return false;
+    vertices.resize(size_t(end));
+    auto *dst = vertices.data() + start;
+    if (bridge) {
+        memcpy(dst, dst - stride, stride);
+        memcpy(dst + stride, src, stride);
+    }
+    memcpy(dst + bridge * stride, src, g->vertexCount() * stride);
+    draw.vertexCount += bridge + g->vertexCount();
+    draw.vbCapacity = 0;
+    return true;
+}
+
 bool Renderer::addSlowElement(QSGGeometryNode *gn, QSGRenderNode *rn, const BuildContext &ctx)
 {
     SlowElement e;
     e.node = gn;
     e.renderNode = rn;
+    quint32 depthFlags = 0;
 
     if (gn) {
         const QSGGeometry *g = gn->geometry();
@@ -2141,7 +2199,22 @@ bool Renderer::addSlowElement(QSGGeometryNode *gn, QSGRenderNode *rn, const Buil
             if (!slowAttribute(g->attributes()[i]))
                 return false;
         }
-        e.shader = slowShaderFor(gn->activeMaterial());
+        auto *material = gn->activeMaterial();
+        if (!material)
+            return false;
+        depthFlags = clipDepthFlags(material);
+        if (ctx.clipIndex != ClipNone && !m_slowElems.empty()) {
+            auto &last = m_slowElems.back();
+            if (last.primIndex == m_paintOrder.back() && sameColorGroup(last.node, gn)) {
+                depthFlags = m_states[last.stateIndex].flags;
+                if (!depthFlags && !m_dirtyPrimNodes.contains(gn) && !m_dirtyPrimNodes.contains(last.node)
+                        && appendColorGeometry(last, gn, m_slowVertexData)) {
+                    m_paintOrder.push_back(last.primIndex);
+                    return true;
+                }
+            }
+        }
+        e.shader = slowShaderFor(material);
         if (!e.shader)
             return false;
 
@@ -2158,6 +2231,7 @@ bool Renderer::addSlowElement(QSGGeometryNode *gn, QSGRenderNode *rn, const Buil
 
     e.stateIndex = quint32(m_states.size());
     m_states.push_back(makeStateRecord(ctx.local, ctx.opacity, ctx.clipIndex, ctx.rootSlot));
+    m_states.back().flags = depthFlags;
 
     e.primIndex = quint32(m_prims.size());
     const quint32 slowIndex = quint32(m_slowElems.size());
@@ -2289,11 +2363,11 @@ static QRhiSampler *fallbackSampler(SharedState *shared)
                                       : shared->samplers.constBegin().value();
 }
 
-static bool inheritsClipDepth(const QSGGeometryNode *node)
+static bool inheritsClipDepth(const QSGGeometryNode *node, bool fixed)
 {
     const auto flags = node->activeMaterial()->flags();
     const auto *g = node->geometry();
-    if (flags.testFlag(QSGMaterial::RequiresFullMatrix) || flags.testFlag(QSGMaterial::NoBatching)
+    if (flags.testFlag(QSGMaterial::RequiresFullMatrix)
             || g->indexType() != QSGGeometry::UnsignedShortType)
         return false;
     constexpr std::array modes{QSGGeometry::DrawTriangles, QSGGeometry::DrawTriangleStrip,
@@ -2308,7 +2382,7 @@ static bool inheritsClipDepth(const QSGGeometryNode *node)
                 return a.isVertexCoordinate && a.type == QSGGeometry::FloatType && a.tupleSize == 2;
             });
         if (p->type() == QSGNode::TransformNodeType
-                && static_cast<const QSGTransformNode *>(p)->matrix().flags() >= limit)
+                && (fixed || static_cast<const QSGTransformNode *>(p)->matrix().flags() >= limit))
             return false;
     }
     return false;
@@ -2322,8 +2396,7 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
     }
 
     QSGMaterial *material = e.node->activeMaterial();
-    if (!e.needsPrepare && (typeid(*material) == typeid(QSGFlatColorMaterial)
-                           || typeid(*material) == typeid(QSGVertexColorMaterial)))
+    if (!e.needsPrepare && staticColorMaterial(*material))
         return;
     QSGMaterialShader *shader = e.shader;
     const bool dynamicPipeline = shader->flags().testFlag(QSGMaterialShader::UpdatesGraphicsPipelineState);
@@ -2337,7 +2410,7 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
     m_current_projection_matrix[0] = projectionMatrix(0);
     const auto &model = m_current_model_view_matrix;
     const bool planar = nsr.clipIndex != ClipNone && (model(2, 0) || model(2, 1) || model(2, 3))
-            && inheritsClipDepth(e.node);
+            && !(nsr.flags & QSGMaterial::NoBatching) && inheritsClipDepth(e.node);
     m_current_projection_matrix[0](2, 2) = planar ? 0.0f : m_zRangeValue;
     m_current_projection_matrix[0](2, 3) = m_prims[e.primIndex].z;
     m_current_resource_update_batch = rub;
@@ -2468,11 +2541,13 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
     const float lineWidth = drawsLines && m_rhi->isFeatureSupported(QRhi::WideLines)
             && g->lineWidth() > 0.0f ? g->lineWidth() : 1.0f;
 
+    const auto srcAlpha = ps.separateBlendFactors ? ps.srcAlpha : ps.srcColor;
+    const auto dstAlpha = ps.separateBlendFactors ? ps.dstAlpha : ps.dstColor;
     const quint64 stateKey = quint64(ps.blendEnable) | (quint64(ps.srcColor) << 1)
-            | (quint64(ps.dstColor) << 7) | (quint64(ps.srcAlpha) << 13)
-            | (quint64(ps.dstAlpha) << 19) | (quint64(ps.opColor) << 25)
+            | (quint64(ps.dstColor) << 7) | (quint64(srcAlpha) << 13)
+            | (quint64(dstAlpha) << 19) | (quint64(ps.opColor) << 25)
             | (quint64(quint32(ps.colorWrite.toInt())) << 30) | (quint64(ps.cullMode) << 35)
-            | (quint64(ps.separateBlendFactors) << 38) | (quint64(ps.opAlpha) << 40)
+            | (quint64(ps.opAlpha) << 40)
             | (quint64(invertFrontFace()) << 44) | (quint64(e.stencil) << 45)
             | (quint64(wireframe) << 46);
     QRhiVertexInputLayout layout;
@@ -2525,10 +2600,8 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
     blend.enable = ps.blendEnable;
     blend.srcColor = QRhiGraphicsPipeline::BlendFactor(ps.srcColor);
     blend.dstColor = QRhiGraphicsPipeline::BlendFactor(ps.dstColor);
-    blend.srcAlpha = QRhiGraphicsPipeline::BlendFactor(
-            ps.separateBlendFactors ? ps.srcAlpha : ps.srcColor);
-    blend.dstAlpha = QRhiGraphicsPipeline::BlendFactor(
-            ps.separateBlendFactors ? ps.dstAlpha : ps.dstColor);
+    blend.srcAlpha = QRhiGraphicsPipeline::BlendFactor(srcAlpha);
+    blend.dstAlpha = QRhiGraphicsPipeline::BlendFactor(dstAlpha);
     blend.opColor = QRhiGraphicsPipeline::BlendOp(ps.opColor);
     blend.opAlpha = QRhiGraphicsPipeline::BlendOp(ps.opAlpha);
     blend.colorWrite = QRhiGraphicsPipeline::ColorMask(int(ps.colorWrite));
@@ -2748,6 +2821,19 @@ QRhiGraphicsPipeline *Renderer::stencilPipelineFor(const QSGGeometry *g, bool fi
     return ps;
 }
 
+static void drawGeometry(QRhiCommandBuffer *cb, const auto &draw, QRhiBuffer *vbuf, quint32 vbOffset,
+                         QRhiBuffer *ibuf, quint32 ibOffset)
+{
+    const QRhiCommandBuffer::VertexInput vin(vbuf, vbOffset);
+    if (draw.indexCount > 0) {
+        cb->setVertexInput(0, 1, &vin, ibuf, ibOffset, draw.indexFormat);
+        cb->drawIndexed(draw.indexCount);
+    } else {
+        cb->setVertexInput(0, 1, &vin);
+        cb->draw(draw.vertexCount);
+    }
+}
+
 void Renderer::stampStencilChain(StencilChain &chain, const QRhiViewport &viewport)
 {
     if (!m_stencilSrb)
@@ -2763,14 +2849,7 @@ void Renderer::stampStencilChain(StencilChain &chain, const QRhiViewport &viewpo
         const QRhiCommandBuffer::DynamicOffset dynOfs(0, dc.ubufOffset);
         cb->setShaderResources(m_stencilSrb, 1, &dynOfs);
         cb->setStencilRef(dc.stencilRef);
-        const QRhiCommandBuffer::VertexInput vin(m_stencilVbuf, dc.vbufOffset);
-        if (dc.indexCount > 0) {
-            cb->setVertexInput(0, 1, &vin, m_stencilIbuf, dc.ibufOffset, dc.indexFormat);
-            cb->drawIndexed(dc.indexCount);
-        } else {
-            cb->setVertexInput(0, 1, &vin);
-            cb->draw(dc.vertexCount);
-        }
+        drawGeometry(cb, dc, m_stencilVbuf, dc.vbufOffset, m_stencilIbuf, dc.ibufOffset);
     }
 }
 
@@ -2787,14 +2866,7 @@ void Renderer::drawSlowElement(const SlowElement &e, const QRhiViewport &viewpor
     if (e.stencil)
         cb->setStencilRef(e.stencilRef);
     cb->setShaderResources(e.srb);
-    const QRhiCommandBuffer::VertexInput vin(m_slowVbuf, e.vbOffset);
-    if (e.indexCount > 0) {
-        cb->setVertexInput(0, 1, &vin, m_slowIbuf, e.ibOffset, e.indexFormat);
-        cb->drawIndexed(e.indexCount);
-    } else {
-        cb->setVertexInput(0, 1, &vin);
-        cb->draw(e.vertexCount);
-    }
+    drawGeometry(cb, e, m_slowVbuf, e.vbOffset, m_slowIbuf, e.ibOffset);
 }
 
 void Renderer::drawRenderNode(const SlowElement &e, const QRhiViewport &viewport)
@@ -2860,9 +2932,6 @@ bool Renderer::resolveClip(size_t i, const QRect &deviceRect, const QMatrix4x4 &
 {
     const ClipRecord &c = m_clips[i];
     const quint32 oldKind = m_resolvedClips[i].kind;
-
-    m_clipChainHasNonAabb[i] = !c.rectangular
-            || (c.parentIndex != ClipNone && m_clipChainHasNonAabb[c.parentIndex]);
     if (!c.rectangular) {
         m_resolvedClips[i] = ResolvedClip{{-1e30f, -1e30f, 1e30f, 1e30f}, {}, {}, {},
                                           c.parentIndex, 0, 0, 0};
@@ -2888,7 +2957,6 @@ bool Renderer::resolveClip(size_t i, const QRect &deviceRect, const QMatrix4x4 &
         };
         if (oldKind != 1)
             m_runClipsStale = true;
-        m_clipChainHasNonAabb[i] = 1;
         m_resolvedClipDeviceRects[i] = QRect();
         return true;
     }
@@ -2947,16 +3015,15 @@ bool Renderer::resolvePatchedClips(bool rootsChanged)
     for (size_t i = 0; i < m_clips.size(); ++i) {
         const bool moved = full || (m_anyClipPatched && m_clipPatched[i])
                 || (rootsChanged && m_rootChanged[m_clips[i].rootIndex]);
-        if (!moved) {
-            const auto &c = m_clips[i];
-            m_clipChainHasNonAabb[i] = !c.rectangular || m_resolvedClips[i].kind != 0
-                    || (c.parentIndex != ClipNone && m_clipChainHasNonAabb[c.parentIndex]);
-            continue;
+        if (moved) {
+            if (!resolveClip(i, deviceRect, proj, invProj))
+                return false;
+            if (!full)
+                m_dirtyClips.add(quint32(i));
         }
-        if (!resolveClip(i, deviceRect, proj, invProj))
-            return false;
-        if (!full)
-            m_dirtyClips.add(quint32(i));
+        const ClipRecord &c = m_clips[i];
+        m_clipChainHasNonAabb[i] = !c.rectangular || m_resolvedClips[i].kind != 0
+                || (c.parentIndex != ClipNone && m_clipChainHasNonAabb[c.parentIndex]);
     }
     return true;
 }
@@ -3004,14 +3071,18 @@ quint32 Renderer::allocateStateSlot()
     return quint32(m_states.size() - 1);
 }
 
+static constexpr int textureSlotIndex(const PrimRecord &prim, bool bindless)
+{
+    return bindless ? int((prim.kindTex >> 13) & 0x3ffu) : int((prim.kindTex >> 8) & 0xfu);
+}
+
 void Renderer::freeSpan(const PrimSpan &span)
 {
     for (quint32 p = span.firstPrim; p < span.firstPrim + span.capacity; ++p) {
         const quint32 set = m_primSet[p];
         if (m_primTex[p].texture && set != AnySet && set < quint32(m_textureSets.size())) {
             TextureSet &ts = m_textureSets[set];
-            const int slot = ts.page ? int((m_prims[p].kindTex >> 13) & 0x3ffu)
-                                     : int((m_prims[p].kindTex >> 8) & 0xfu);
+            const int slot = textureSlotIndex(m_prims[p], bool(ts.page));
             if (slot < ts.refs.size() && ts.refs[slot] && --ts.refs[slot] == 0)
                 releaseTextureSlot(ts, slot);
         }
@@ -3140,6 +3211,37 @@ void Renderer::assignBindlessTextureSlot(quint32 p, bool existingOnly)
             | (quint32(slot) << 13) | (quint32(sampler) << 23);
 }
 
+static qsizetype appendTextureEntry(auto &sets, size_t &setIndex, const TexRef &tex,
+                                    bool checkSamplerConflicts)
+{
+    auto *set = &sets[setIndex];
+    if (set->entries.size() >= int(texSlotsPerSet)
+            || (checkSamplerConflicts && set->hasSamplerConflict(tex.texture, tex.sampler))) {
+        if (++setIndex == sets.size())
+            sets.emplace_back();
+        set = &sets[setIndex];
+    }
+    set->entries.append(tex);
+    set->refs.append(0);
+    return set->entries.size() - 1;
+}
+
+static bool matchesTextureSlot(const TexRef &entry, const TexRef &tex)
+{
+    return entry == tex && entry.glyphCache == tex.glyphCache
+            && (!tex.glyphCache || entry.source == tex.source);
+}
+
+static void bindTextureSlot(auto &set, qsizetype slot, quint32 setIndex, const TexRef &tex,
+                            quint32 &primSet, PrimRecord &prim)
+{
+    if (set.entries[slot].source != tex.source)
+        set.entries[slot].source = nullptr;
+    ++set.refs[slot];
+    primSet = setIndex;
+    prim.kindTex = (prim.kindTex & ~0xf00u) | (quint32(slot) << 8);
+}
+
 void Renderer::assignIncrementalTextureSlot(quint32 p)
 {
     if (m_shared->bindlessLayout) {
@@ -3148,112 +3250,95 @@ void Renderer::assignIncrementalTextureSlot(quint32 p)
     }
     const TexRef &tex = m_primTex[p];
     const bool checkSamplerConflicts = m_rhi->backend() == QRhi::OpenGLES2;
-    int foundSet = -1, foundSlot = -1, freeSet = -1, freeSlot = -1;
-    int staleSet = -1, staleSlot = -1;
-    for (int s = 0; s < int(m_textureSets.size()) && foundSet < 0; ++s) {
-        TextureSet &ts = m_textureSets[s];
-        const bool samplerConflict = checkSamplerConflicts
-                && ts.hasSamplerConflict(tex.texture, tex.sampler);
-        for (int e = 0; e < ts.entries.size(); ++e) {
-            if (ts.entries[e] == tex) {
-                foundSet = s;
-                foundSlot = e;
-                break;
-            }
-            if (!samplerConflict && !ts.entries[e].texture && freeSet < 0) {
-                freeSet = s;
-                freeSlot = e;
-            }
-            if (tex.source && ts.entries[e].source == tex.source
-                    && ts.entries[e].sampler == tex.sampler && ts.entries[e].texture
-                    && staleSet < 0) {
-                staleSet = s;
-                staleSlot = e;
+    const auto bind = [&](size_t s, qsizetype slot) {
+        bindTextureSlot(m_textureSets[s], slot, quint32(s), tex, m_primSet[p], m_prims[p]);
+    };
+    struct Slot { size_t set = 0; qsizetype index = -1; };
+    Slot vacant, stale;
+    for (size_t s = 0; s < m_textureSets.size(); ++s) {
+        const TextureSet &set = m_textureSets[s];
+        qsizetype hole = -1;
+        for (qsizetype e = 0; e < set.entries.size(); ++e) {
+            const TexRef &entry = set.entries[e];
+            if (matchesTextureSlot(entry, tex))
+                return bind(s, e);
+            if (!entry.texture) {
+                if (hole < 0)
+                    hole = e;
+            } else if (stale.index < 0 && tex.source && entry.source == tex.source
+                       && entry.sampler == tex.sampler) {
+                stale = { s, e };
             }
         }
+        if (vacant.index < 0 && hole >= 0
+                && (!checkSamplerConflicts || !set.hasSamplerConflict(tex.texture, tex.sampler)))
+            vacant = { s, hole };
     }
-    if (foundSet < 0 && staleSet >= 0) {
+    if (stale.index >= 0) {
         retargetTextureEntries(tex.source, tex.texture);
-        foundSet = staleSet;
-        foundSlot = staleSlot;
+        return bind(stale.set, stale.index);
     }
-    if (foundSet < 0) {
-        if (freeSet >= 0) {
-            foundSet = freeSet;
-            foundSlot = freeSlot;
-            m_textureSets[foundSet].entries[foundSlot] = tex;
-        } else {
-            const TextureSet &last = m_textureSets.back();
-            if (last.entries.size() >= int(texSlotsPerSet)
-                    || (checkSamplerConflicts && last.hasSamplerConflict(tex.texture, tex.sampler))) {
-                m_textureSets.emplace_back();
-            }
-            TextureSet &ts = m_textureSets.back();
-            foundSet = int(m_textureSets.size()) - 1;
-            foundSlot = ts.entries.size();
-            ts.entries.append(tex);
-            ts.refs.append(0);
-        }
-        m_textureSetSrbsDirty = true;
+    if (vacant.index >= 0) {
+        m_textureSets[vacant.set].entries[vacant.index] = tex;
+    } else {
+        vacant.set = m_textureSets.size() - 1;
+        vacant.index = appendTextureEntry(m_textureSets, vacant.set, tex, checkSamplerConflicts);
     }
-    ++m_textureSets[foundSet].refs[foundSlot];
-    m_primSet[p] = quint32(foundSet);
-    m_prims[p].kindTex = (m_prims[p].kindTex & ~0xf00u) | (quint32(foundSlot) << 8);
+    m_textureSetSrbsDirty = true;
+    bind(vacant.set, vacant.index);
+}
+
+static float assignPaintDepth(std::span<const quint32> order, std::span<PrimRecord> prims, auto touch)
+{
+    const float range = 1.0f / float(order.size() + 1);
+    quint32 k = 0;
+    for (quint32 p : order) {
+        prims[p].z = 1.0f - float(++k) * range;
+        touch(p);
+    }
+    return range;
 }
 
 void Renderer::assignIncrementalZ()
 {
     const quint32 n = quint32(m_paintOrder.size());
-    const auto renormalize = [this, n]() {
-        const float zRange = 1.0f / float(n + 1);
-        m_zRangeValue = zRange;
-        for (quint32 k = 0; k < n; ++k) {
-            const quint32 p = m_paintOrder[k];
-            m_prims[p].z = 1.0f - float(k + 1) * zRange;
-            m_dirtyPrims.add(p);
-        }
-    };
-
+    const auto zAt = [this](quint32 k) { return m_prims[m_paintOrder[k]].z; };
     float prevZ = 1.0f;
     quint32 k = 0;
     while (k < n) {
-        const float z = m_prims[m_paintOrder[k]].z;
-        if (z >= 0.0f) {
-            if (z >= prevZ) {
-                renormalize();
-                return;
-            }
+        if (const float z = zAt(k); z >= 0.0f) {
+            if (z >= prevZ)
+                break;
             prevZ = z;
             ++k;
             continue;
         }
         quint32 j = k + 1;
-        while (j < n && m_prims[m_paintOrder[j]].z < 0.0f)
+        while (j < n && zAt(j) < 0.0f)
             ++j;
-        const float nextZ = j < n ? m_prims[m_paintOrder[j]].z : 0.0f;
-        if (nextZ >= prevZ) {
-            renormalize();
-            return;
-        }
+        const float nextZ = j < n ? zAt(j) : 0.0f;
         const float step = (prevZ - nextZ) / float(j - k + 1);
-        if (step < 1e-7f) {
-            renormalize();
-            return;
-        }
-        for (quint32 i = k; i < j; ++i) {
-            const quint32 p = m_paintOrder[i];
+        if (nextZ >= prevZ || step < 1e-7f)
+            break;
+        for (; k < j; ++k) {
+            const quint32 p = m_paintOrder[k];
             prevZ -= step;
             m_prims[p].z = prevZ;
             m_dirtyPrims.add(p);
         }
-        k = j;
     }
+    if (k < n)
+        m_zRangeValue = assignPaintDepth(m_paintOrder, m_prims, [this](quint32 p) { m_dirtyPrims.add(p); });
 }
 
 void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResourceUpdateBatch *rub)
 {
     QVarLengthArray<BuiltPrim, 16> built;
-    const auto visit = [this, rub, &built](this const auto &self, QSGNode *node, BuildContext ctx) -> void {
+    constexpr quint32 maxDepthSlots = 1u << (std::numeric_limits<float>::digits - 1);
+    struct Gap { quint32 end, padding; };
+    QVarLengthArray<Gap, 16> gaps;
+    quint32 padding = 0;
+    const auto visit = [&](this const auto &self, QSGNode *node, BuildContext ctx) -> void {
         if (node->isSubtreeBlocked()) {
             qCDebug(lcGpuRenderer, "blocked subtree at %p type %d", (void *) node, int(node->type()));
             return;
@@ -3297,6 +3382,22 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
             break;
         case QSGNode::GeometryNodeType: {
             QSGGeometryNode *gn = static_cast<QSGGeometryNode *>(node);
+            const auto pushSpanOrder = [this](const PrimSpan &span) {
+                for (quint32 i = 0; i < span.capacity; ++i)
+                    m_paintOrder.push_back(span.firstPrim + i);
+            };
+            const auto storePrim = [this](quint32 p, const PrimRecord &prim, const auto &tex,
+                                          bool opaque, bool core, const ArenaRef &ref) {
+                m_prims[p] = prim;
+                m_primTex[p] = tex;
+                m_primSet[p] = AnySet;
+                m_primIsOpaque[p] = opaque ? 1 : 0;
+                m_primIsCore[p] = core ? 1 : 0;
+                m_primSlow[p] = SlowNone;
+                m_arenaRefs[p] = ref;
+                if (m_structuralWalk && tex.texture)
+                    assignIncrementalTextureSlot(p);
+            };
             if (ctx.clipIndex == ClipUnsupported || ctx.opacity < 0.001f) {
                 if (ctx.clipIndex == ClipUnsupported) {
                     qCDebug(lcGpuRenderer, "skip: geometry node %p under unsupported clip", (void *) gn);
@@ -3336,8 +3437,7 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
                     }
                     if (scaleChanged)
                         refreshScaleDependentPrims(gn, span, ctx.local);
-                    for (quint32 i = 0; i < span.capacity; ++i)
-                        m_paintOrder.push_back(span.firstPrim + i);
+                    pushSpanOrder(span);
                     break;
                 }
                 if (forceSlow) {
@@ -3391,12 +3491,6 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
                 prim.stateIndex = stateIndex;
                 prim.kindTex |= bp.baseOpaque ? (1u << 12) : 0;
                 prim.z = -1.0f;
-                m_prims[p] = prim;
-                m_primTex[p] = bp.tex;
-                m_primSet[p] = AnySet;
-                m_primIsOpaque[p] = bp.baseOpaque && ctx.opacity > 0.999f ? 1 : 0;
-                m_primIsCore[p] = bp.promotedCore ? 1 : 0;
-                m_primSlow[p] = SlowNone;
 
                 ArenaRef ref;
                 if (bp.arenaTopology != ArenaTopology::None) {
@@ -3407,35 +3501,23 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
                     writeArena<ArenaWrite::Append>(bp, ref, m_arenaVertexData, m_arenaIndexData,
                                                    m_dirtyArenaVerts, m_dirtyArenaIndices);
                 }
-                m_arenaRefs[p] = ref;
-                if (m_structuralWalk && bp.tex.texture)
-                    assignIncrementalTextureSlot(p);
+                storePrim(p, prim, bp.tex, bp.baseOpaque && ctx.opacity > 0.999f, bp.promotedCore, ref);
             }
 
+            const quint32 last = span.firstPrim + span.primCount - 1;
             for (quint32 i = 0; i < slack; ++i) {
-                const quint32 last = span.firstPrim + span.primCount - 1;
                 const quint32 p = span.firstPrim + span.primCount + i;
                 PrimRecord placeholder = m_prims[last];
-                placeholder.rect[0] = placeholder.rect[1] = 0.0f;
-                placeholder.rect[2] = placeholder.rect[3] = 0.0f;
+                std::ranges::fill(placeholder.rect, 0.0f);
                 placeholder.color = 0;
                 placeholder.extra[3] = 0.0f;
-                m_prims[p] = placeholder;
-                m_primTex[p] = m_primTex[last];
-                m_primSet[p] = AnySet;
-                m_primIsOpaque[p] = 0;
-                m_primIsCore[p] = 0;
-                m_arenaRefs[p] = ArenaRef();
-                m_primSlow[p] = SlowNone;
-                if (m_structuralWalk && m_primTex[p].texture)
-                    assignIncrementalTextureSlot(p);
+                storePrim(p, placeholder, m_primTex[last], false, false, ArenaRef());
             }
             if (m_structuralWalk) {
                 m_dirtyStates.add(stateIndex);
                 m_dirtyPrims.add(span.firstPrim, span.firstPrim + span.capacity - 1);
             }
-            for (quint32 i = 0; i < span.capacity; ++i)
-                m_paintOrder.push_back(span.firstPrim + i);
+            pushSpanOrder(span);
             m_nodeToPrim.insert(gn, span);
             break;
         }
@@ -3453,23 +3535,42 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
             break;
         }
 
+        const bool clip = node->type() == QSGNode::ClipNodeType && !m_structuralWalk;
+        const quint32 start = clip ? quint32(m_paintOrder.size()) + padding : 0;
         for (QSGNode *child = node->firstChild(); child; child = child->nextSibling()) {
             if (m_structuralAbort)
                 return;
             self(child, ctx);
         }
+        if (clip) {
+            const auto end = quint32(m_paintOrder.size());
+            padding = std::min(maxDepthSlots, padding + std::max(4u, (end + padding - start) / 4));
+            gaps.emplace_back(end, padding);
+        }
     };
     visit(root, initial);
+    if (m_structuralWalk)
+        return;
+
+    const auto count = quint32(m_paintOrder.size());
+    if (m_slowElems.empty() || gaps.isEmpty() || quint64(count) + padding >= maxDepthSlots) {
+        m_zRangeValue = assignPaintDepth(m_paintOrder, m_prims, [](quint32) {});
+        return;
+    }
+    const double range = 1.0 / (count + padding);
+    m_zRangeValue = float(range);
+    if (gaps.back().end != count)
+        gaps.emplace_back(count, padding);
+    quint32 k = 0, offset = 0;
+    for (auto [end, cumulative] : gaps) {
+        for (; k < end; ++k)
+            m_prims[m_paintOrder[k]].z = 1.0f - float((k + 1 + offset) * range);
+        offset = cumulative;
+    }
 }
 
 void Renderer::assignZAndTextureSets()
 {
-    const quint32 paintCount = quint32(m_paintOrder.size());
-    const float zRange = 1.0f / float(paintCount + 1);
-    m_zRangeValue = zRange;
-    for (quint32 k = 0; k < paintCount; ++k)
-        m_prims[m_paintOrder[k]].z = 1.0f - float(k + 1) * zRange;
-
     m_primSet.assign(m_prims.size(), AnySet);
     if (m_shared->bindlessLayout) {
         if (m_textureSets.empty()) {
@@ -3507,27 +3608,17 @@ void Renderer::assignZAndTextureSets()
     const bool checkSamplerConflicts = m_rhi->backend() == QRhi::OpenGLES2;
     m_textureSetSrbsDirty = true;
 
-    for (quint32 k = 0; k < paintCount; ++k) {
-        const quint32 i = m_paintOrder[k];
+    for (const quint32 i : m_paintOrder) {
         const TexRef &tex = m_primTex[i];
         if (!tex.texture)
             continue;
-        TextureSet *set = &m_textureSets[setIndex];
-        qsizetype found = set->entries.indexOf(tex);
-        if (found < 0) {
-            if (set->entries.size() >= int(texSlotsPerSet)
-                    || (checkSamplerConflicts && set->hasSamplerConflict(tex.texture, tex.sampler))) {
-                if (++setIndex == m_textureSets.size())
-                    m_textureSets.emplace_back();
-                set = &m_textureSets[setIndex];
-            }
-            set->entries.append(tex);
-            set->refs.append(0);
-            found = set->entries.size() - 1;
-        }
-        ++set->refs[found];
-        m_primSet[i] = quint32(setIndex);
-        m_prims[i].kindTex = (m_prims[i].kindTex & ~0xf00u) | (quint32(found) << 8);
+        const auto &entries = m_textureSets[setIndex].entries;
+        const auto it = std::ranges::find_if(entries, [&](const TexRef &entry) {
+            return matchesTextureSlot(entry, tex);
+        });
+        const qsizetype slot = it != entries.end() ? it - entries.begin()
+                : appendTextureEntry(m_textureSets, setIndex, tex, checkSamplerConflicts);
+        bindTextureSlot(m_textureSets[setIndex], slot, quint32(setIndex), tex, m_primSet[i], m_prims[i]);
     }
     for (size_t i = setIndex + 1; i < m_textureSets.size(); ++i)
         delete m_textureSets[i].srb;
@@ -3600,25 +3691,18 @@ void Renderer::buildDrawList()
         };
 
         if (opaquePass) {
-            constexpr quint32 quadBucket = 0;
-            constexpr quint32 arenaBase = 1;
-            constexpr quint32 slowBucket = arenaBase + quint32(ArenaFamilyCount) * 2;
-            static_assert(slowBucket + 1 == OpaqueBucketCount);
-            auto &buckets = m_opaqueBuckets;
+            auto buckets = std::span(m_opaqueBuckets).first<ArenaFamilyCount * 2>();
             for (auto &bucket : buckets)
                 bucket.clear();
             for (quint32 i : std::views::reverse(m_paintOrder)) {
                 if (!m_primIsOpaque[i])
                     continue;
-                quint32 b;
-                if (m_primSlow[i] != SlowNone)
-                    b = slowBucket;
-                else if (m_arenaRefs[i].topology == ArenaTopology::None)
-                    b = quadBucket;
+                Q_ASSERT(m_primSlow[i] == SlowNone);
+                const auto &ref = m_arenaRefs[i];
+                if (ref.topology == ArenaTopology::None)
+                    handlePrim(i);
                 else
-                    b = arenaBase + quint32(m_arenaRefs[i].family) * 2
-                            + (m_arenaRefs[i].topology == ArenaTopology::Triangles ? 1 : 0);
-                buckets[b].push_back(i);
+                    buckets[quint32(ref.family) * 2 + (ref.topology == ArenaTopology::Triangles)].push_back(i);
             }
             for (const auto &bucket : buckets)
                 std::ranges::for_each(bucket, handlePrim);
@@ -3863,6 +3947,8 @@ void Renderer::rebuildScene(QRhiResourceUpdateBatch *rub)
     }
 
     assignZAndTextureSets();
+    if (!m_slowElems.empty())
+        m_paintOrder.erase(std::ranges::unique(m_paintOrder).begin(), m_paintOrder.end());
     buildDrawList();
     buildArenaIndirectData();
     syncRootMatrixData();
@@ -3896,7 +3982,7 @@ void Renderer::structuralUpdateScene(QRhiResourceUpdateBatch *rub)
                 && m_gradientWasteWords * 2 > m_gradientStopData.size())
             || (m_roots.size() > 64
                 && size_t(m_nodeToRootSlot.size() + 1) * 2 < m_roots.size());
-    if (!m_slowElems.empty() || fragmented || m_nodeToPrim.isEmpty()) {
+    if (m_needsFullRebuild || !m_slowElems.empty() || fragmented || m_nodeToPrim.isEmpty()) {
         rebuildScene(rub);
         return;
     }
@@ -4189,7 +4275,7 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
 
     if (m_primSlow[first] != SlowNone) {
         SlowElement &e = m_slowElems[m_primSlow[first]];
-        if (!e.node)
+        if (!e.node || !e.vbCapacity)
             return false;
         const QSGGeometry *g = e.node->geometry();
         if (e.vertexCount == 4 && g->vertexCount() == 4
@@ -4205,6 +4291,24 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
             return false;
         if (slowShaderFor(e.node->activeMaterial()) != e.shader)
             return false;
+        if (state.clipIndex != ClipNone) {
+            const size_t index = m_primSlow[first];
+            for (size_t i = index; i < std::min(index + 2, m_slowElems.size()); ++i) {
+                const auto &draw = m_slowElems[i];
+                if (!draw.node || !draw.node->activeMaterial())
+                    continue;
+                quint32 flags = clipDepthFlags(draw.node->activeMaterial());
+                if (i) {
+                    const auto &prev = m_slowElems[i - 1];
+                    const quint32 inherited = m_states[prev.stateIndex].flags;
+                    if (flags != inherited && prev.primIndex + 1 == draw.primIndex
+                            && sameColorGroup(prev.node, draw.node))
+                        flags = inherited;
+                }
+                if (flags != m_states[draw.stateIndex].flags)
+                    return false;
+            }
+        }
         const quint32 vbytes = quint32(g->vertexCount()) * quint32(g->sizeOfVertex());
         const auto indexFormat = slowIndexFormat(*g);
         const quint32 ibytes = quint32(g->indexCount()) * arenaIndexBytes(indexFormat);
@@ -4236,12 +4340,10 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     QVarLengthArray<BuiltPrim, 16> built;
     if (!buildPrimsForNode(gn, abs, rub, &built))
         return false;
-    const quint32 capacity = qMax(span.capacity, span.primCount);
-    if (quint32(built.size()) != span.primCount
-            && quint32(built.size()) > capacity) {
+    if (quint32(built.size()) > span.capacity) {
         m_slackNodes.insert(gn);
         qCDebug(lcGpuRenderer, "patch fail %p: prim count %d -> %d (capacity %d)",
-                (void *) gn, int(span.primCount), int(built.size()), int(capacity));
+                (void *) gn, int(span.primCount), int(built.size()), int(span.capacity));
         return false;
     }
 
@@ -4254,16 +4356,23 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
         const quint32 subpixelKind = quint32(MaterialKind::SdfTextSubpixel);
         if ((bp.prim.kindTex == subpixelKind) != ((m_prims[p].kindTex & 0xffu) == subpixelKind))
             return false;
-        if (!(bp.tex == m_primTex[p]) || bp.tex.source != m_primTex[p].source) {
-            if (bp.tex.source && bp.tex.source == m_primTex[p].source
-                    && bp.tex.sampler == m_primTex[p].sampler) {
-                retargetTextureEntries(bp.tex.source, bp.tex.texture);
-                m_primTex[p] = bp.tex;
-            } else {
-                qCDebug(lcGpuRenderer, "patch fail %p: texture %p -> %p", (void *) gn,
-                        (void *) m_primTex[p].texture, (void *) bp.tex.texture);
+        const TexRef &old = m_primTex[p];
+        if (bp.tex.source != old.source || bp.tex.sampler != old.sampler
+                || bool(bp.tex.texture) != bool(old.texture))
+            return false;
+        if (bp.tex.texture) {
+            if (m_primSet[p] == AnySet)
                 return false;
+            const auto &set = m_textureSets[m_primSet[p]];
+            const TexRef &bound = set.entries[textureSlotIndex(m_prims[p], bool(set.page))];
+            if (bound.textureId != bp.tex.textureId) {
+                if (!bp.tex.source || bound.source != bp.tex.source) {
+                    m_needsFullRebuild = true;
+                    return false;
+                }
+                retargetTextureEntries(bp.tex.source, bp.tex.texture);
             }
+            m_primTex[p] = bp.tex;
         }
         if (quint8(bp.baseOpaque && state.opacity > 0.999f) != m_primIsOpaque[p]
                 || bp.promotedCore != bool(m_primIsCore[p]))
@@ -4574,6 +4683,17 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     const quint64 orderBufferBytes = m_shared->bindlessLayout ? ((orderBytes + 15) & ~quint64(15)) : orderBytes;
     auto resetOnFailure = qScopeGuard([this] { releaseCachedResources(); });
     bool srbInvalid = false;
+    const auto ensureUniform = [&](QRhiBuffer *&buf, bool isStatic) {
+        return ensureBufferCapacity(m_rhi, buf, isStatic ? QRhiBuffer::Static : QRhiBuffer::Dynamic,
+                                    QRhiBuffer::UniformBuffer, sizeof(viewData), srbInvalid);
+    };
+    const auto writeUniform = [rub](QRhiBuffer *buf, bool isStatic, const auto &data) {
+        static_assert(sizeof(data) == sizeof(viewData));
+        if (isStatic)
+            rub->uploadStaticBuffer(buf, 0, sizeof(data), &data);
+        else
+            rub->updateDynamicBuffer(buf, 0, sizeof(data), &data);
+    };
     const auto ensureData = [&](QRhiBuffer *&buf, DirtyRange &dirty, quint64 count, quint32 stride,
                                 QRhiBuffer::UsageFlag usage = QRhiBuffer::StorageBuffer) {
         if (!count && usage != QRhiBuffer::StorageBuffer)
@@ -4633,9 +4753,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
                 || !storage(m_indirectBuf, quint64(m_runs.size()) * sizeof(QRhiIndirectDrawCommand),
                             QRhiBuffer::IndirectBuffer)
                 || !storage(m_cullRunBuf, quint64(m_runs.size()) * sizeof(CullRun))
-                || !ensureBufferCapacity(m_rhi, m_cullUbuf,
-                                         m_shared->cullTable ? QRhiBuffer::Static : QRhiBuffer::Dynamic,
-                                         QRhiBuffer::UniformBuffer, 80, srbInvalid)
+                || !ensureUniform(m_cullUbuf, m_shared->cullTable)
                 || !storage(m_cullScratchBuf, orderBytes)
                 || !storage(m_cullChunkBuf, quint64(m_cullChunkCount) * sizeof(quint32))) {
             return false;
@@ -4643,9 +4761,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     }
     if (!ensureData(m_clipBuf, m_dirtyClips, m_resolvedClips.size(), sizeof(ResolvedClip))
             || (!gles && !ensureData(m_rootBuf, m_dirtyRoots, m_roots.size(), 16 * sizeof(float)))
-            || !ensureBufferCapacity(m_rhi, m_viewUbuf,
-                                     m_shared->bindlessLayout ? QRhiBuffer::Static : QRhiBuffer::Dynamic,
-                                     QRhiBuffer::UniformBuffer, 80, srbInvalid)) {
+            || !ensureUniform(m_viewUbuf, m_shared->bindlessLayout)) {
         return false;
     }
     const size_t slowVertexBytes = qMax(m_slowVertexData.size(), size_t(!m_slowElems.empty()));
@@ -4709,30 +4825,23 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     const bool uploadDrawList = m_fullUploadPending || m_drawListUploadPending;
     m_arenaIcbsStale |= uploadDrawList;
 #if defined(Q_OS_ANDROID)
-    std::vector<OpaqueInterior> *interiors = nullptr;
-    std::vector<QuadBlock> *blocks = nullptr;
-    if (records) {
-        interiors = &records->interiors;
-        blocks = &records->blocks;
-    } else if (m_rhi->backend() == QRhi::Vulkan && !m_tiledEnabled && !m_shared->bindlessLayout) {
-        const auto it = deferredQuadPipelines.find(this);
-        if (it != deferredQuadPipelines.end()) {
-            interiors = &it->second.interiors;
-            blocks = &it->second.blocks;
-        }
-    }
+    RendererData *quad = records;
+    if (!quad && m_rhi->backend() == QRhi::Vulkan && !m_tiledEnabled && !m_shared->bindlessLayout)
+        quad = &deferredQuadPipelines[this];
 
-    if (blocks) {
+    std::span<OpaqueInterior> interiors;
+    if (quad) {
+        auto &blocks = quad->blocks;
         if (uploadDrawList || m_dirtyPrims.isValid() || m_dirtyStates.isValid()) {
-            blocks->clear();
+            blocks.clear();
         } else if (m_dirtyRoots.isValid() && !m_cullActive && m_order.size() >= QuadBlock::MinQuads) {
             const size_t count = (m_order.size() + QuadBlock::Size - 1) / QuadBlock::Size;
-            const size_t limit = std::min(count, blocks->size() + 128);
-            blocks->reserve(count);
-            while (blocks->size() < limit) {
-                const size_t first = blocks->size() * QuadBlock::Size;
+            const size_t limit = std::min(count, blocks.size() + 128);
+            blocks.reserve(count);
+            while (blocks.size() < limit) {
+                const size_t first = blocks.size() * QuadBlock::Size;
                 const size_t end = std::min(first + QuadBlock::Size, m_order.size());
-                auto &block = blocks->emplace_back();
+                auto &block = blocks.emplace_back();
                 for (size_t j = first; j < end; ++j) {
                     const quint32 i = m_order[j];
                     const quint32 shape = m_primIsCore[i] && i ? i - 1 : i;
@@ -4745,21 +4854,23 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
                 }
             }
         }
-    }
-    if (interiors && uploadDrawList) {
-        size_t count = 0;
-        for (quint32 p : m_paintOrder) {
-            if (!p || !m_primIsCore[p])
-                continue;
-            if (count == interiors->size())
-                interiors->push_back({ p });
-            else if ((*interiors)[count].index != p)
-                (*interiors)[count] = { p };
-            ++count;
+        auto &cache = quad->interiors;
+        if (uploadDrawList) {
+            size_t count = 0;
+            for (quint32 p : m_paintOrder) {
+                if (!p || !m_primIsCore[p])
+                    continue;
+                if (count == cache.size())
+                    cache.push_back({ p });
+                else if (cache[count].index != p)
+                    cache[count] = { p };
+                ++count;
+            }
+            cache.resize(count);
         }
-        interiors->resize(count);
+        interiors = cache;
     }
-    if (interiors && !interiors->empty() && (uploadDrawList || viewDataChanged
+    if (!interiors.empty() && (uploadDrawList || viewDataChanged
             || m_dirtyPrims.isValid() || m_dirtyStates.isValid() || m_dirtyRoots.isValid()
             || m_clipsNeedResolveUpload || m_dirtyClips.isValid()
             || renderTarget().rt->sampleCount() != m_pipelineSampleCount)) {
@@ -4771,8 +4882,8 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         const bool pixelGrid = eligible && std::abs(viewData.projection[0]) == viewData.pixelSize[0]
                 && std::abs(viewData.projection[5]) == viewData.pixelSize[1]
                 && std::abs(viewData.projection[12]) == 1 && std::abs(viewData.projection[13]) == 1;
-        for (auto &entry : *interiors) {
-            auto &core = m_prims[entry.index];
+        for (auto &entry : interiors) {
+            const auto &core = m_prims[entry.index];
             const auto &shape = m_prims[entry.index - 1];
             const auto &state = m_states[core.stateIndex];
             const bool simpleClip = state.clipIndex == ClipNone || !m_clipChainHasNonAabb[state.clipIndex];
@@ -4785,20 +4896,27 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
                 aligned = integral(root.constData()[12 + a]) && integral(state.xform[12 + a])
                         && integral(shape.rect[a]) && integral(shape.rect[a + 2]);
             }
-            if (entry.axis != a || entry.pixelAligned != aligned) {
-                entry.axis = qint8(a);
-                entry.pixelAligned = aligned;
+            const float inset = aligned ? 0 : margin;
+            const OpaqueInterior next{ entry.index, qint8(a), aligned, a >= 0 ? shape.rect[a] + inset : 0,
+                                       a >= 0 ? shape.rect[a + 2] - 2 * inset : 0 };
+            if (entry != next) {
+                entry = next;
                 m_dirtyPrims.add(entry.index);
             }
-            const float inset = aligned ? 0 : margin;
-            if (a >= 0) {
-                entry.start = std::exchange(core.rect[a], shape.rect[a] + inset);
-                entry.size = std::exchange(core.rect[a + 2], shape.rect[a + 2] - 2 * inset);
-            }
         }
-    } else {
-        interiors = nullptr;
     }
+    if (!m_fullUploadPending && !m_dirtyPrims.isValid())
+        interiors = {};
+    const auto swapInteriors = [this, interiors] {
+        for (auto &entry : interiors) {
+            if (entry.axis < 0)
+                continue;
+            auto &core = m_prims[entry.index];
+            std::swap(core.rect[entry.axis], entry.start);
+            std::swap(core.rect[entry.axis + 2], entry.size);
+        }
+    };
+    swapInteriors();
 #endif
     if (records) {
         if (records->sceneIsBasic || records->sceneIsCompact)
@@ -4819,15 +4937,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         upload(m_stateBuf, m_states, m_dirtyStates);
     }
 #if defined(Q_OS_ANDROID)
-    if (interiors) {
-        for (const auto &entry : *interiors) {
-            if (entry.axis >= 0) {
-                auto &core = m_prims[entry.index];
-                core.rect[entry.axis] = entry.start;
-                core.rect[entry.axis + 2] = entry.size;
-            }
-        }
-    }
+    swapInteriors();
 #endif
     if (uploadDrawList && orderBytes)
         rub->uploadStaticBuffer(m_orderBuf, 0, quint32(orderBytes), m_order.data());
@@ -4872,10 +4982,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     }
     const bool viewChanged = srbInvalid || viewDataChanged;
     if (viewChanged) {
-        if (m_shared->bindlessLayout)
-            rub->uploadStaticBuffer(m_viewUbuf, 0, sizeof(viewData), &viewData);
-        else
-            rub->updateDynamicBuffer(m_viewUbuf, 0, sizeof(viewData), &viewData);
+        writeUniform(m_viewUbuf, m_shared->bindlessLayout, viewData);
         memcpy(m_viewDataCache, &viewData, sizeof(viewData));
         m_viewDataCacheValid = true;
     }
@@ -4888,13 +4995,9 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         } cullData{};
         memcpy(cullData.projection, viewData.projection, sizeof(cullData.projection));
         cullData.runCount = quint32(m_runs.size());
-        if (m_shared->cullTable) {
-            if (srbInvalid && m_shared->cullTableOwner == this)
-                m_shared->cullTableOwner = nullptr;
-            rub->uploadStaticBuffer(m_cullUbuf, 0, sizeof(cullData), &cullData);
-        } else {
-            rub->updateDynamicBuffer(m_cullUbuf, 0, sizeof(cullData), &cullData);
-        }
+        if (m_shared->cullTable && srbInvalid && m_shared->cullTableOwner == this)
+            m_shared->cullTableOwner = nullptr;
+        writeUniform(m_cullUbuf, m_shared->cullTable, cullData);
     }
 
     m_tileSrbDirty |= srbInvalid;
@@ -5108,7 +5211,7 @@ bool Renderer::updateTextureSet(TextureSet &set, bool buffersChanged)
 
     std::array<Binding::TextureAndSampler, shaderTextureCount> texSamplers;
     const auto &entries = std::as_const(set.entries);
-    for (qsizetype i = 0; i < shaderTextureCount; ++i) {
+    for (qsizetype i = 0; i < std::ssize(texSamplers); ++i) {
         if (i < entries.size() && entries[i].texture)
             texSamplers[i] = { entries[i].texture, entries[i].sampler };
         else
@@ -5833,8 +5936,6 @@ void Renderer::render()
 
 void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, DrawBindings &bound)
 {
-    const bool gles = usesGlesOrderBuffer(m_orderBuf);
-    const auto *records = gles ? &glesRecords.at(this) : nullptr;
     if (m_tiledThisFrame) {
         cb->setGraphicsPipeline(m_tilePipeline);
         cb->setViewport(viewport);
@@ -5844,6 +5945,8 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
         return;
     }
 
+    const bool gles = usesGlesOrderBuffer(m_orderBuf);
+    const auto *records = gles ? &glesRecords.at(this) : nullptr;
     bool viewportSet = false;
     const auto bindRun = [&](const Run &run, QRhiGraphicsPipeline *pipeline) {
         if (!viewportSet || bound.pipeline != pipeline)
@@ -5873,7 +5976,6 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
 #endif
     quint32 activeStencil = ClipNone;
     int lastStencilRef = 0;
-    const QRhiBuffer *boundArenaInstanceBuf = nullptr;
     int boundArenaIndexFormat = -1;
     for (size_t i = 0; i < m_runs.size(); ++i) {
 #if defined(Q_OS_ANDROID)
@@ -5910,7 +6012,7 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
                 }
             }
             viewportSet = false;
-            boundArenaInstanceBuf = nullptr;
+            boundArenaIndexFormat = -1;
         } else if (run.arenaTopology == ArenaTopology::None) {
 #if defined(Q_OS_ANDROID)
             if (!blocks.empty()) {
@@ -5957,13 +6059,11 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
             const int topoIdx = run.arenaTopology == ArenaTopology::TriangleStrip ? 0 : 1;
             bindRun(run, m_arenaPipelines[famIdx][topoIdx][run.opaque][!run.hasClips]);
             const QRhiCommandBuffer::IndexFormat indexFormat = arenaIndexFormatFor(run.arenaFamily);
-            if (boundArenaInstanceBuf != m_arenaInstanceBuf
-                    || boundArenaIndexFormat != int(indexFormat)) {
+            if (boundArenaIndexFormat != int(indexFormat)) {
                 const QRhiCommandBuffer::VertexInput vin[] = {
                     { m_arenaVbuf, 0 }, { m_arenaInstanceBuf, 0 }
                 };
                 cb->setVertexInput(0, 2, vin, m_arenaIbuf, 0, indexFormat);
-                boundArenaInstanceBuf = m_arenaInstanceBuf;
                 boundArenaIndexFormat = int(indexFormat);
             }
             if (run.arenaSpanCount > 0) {
