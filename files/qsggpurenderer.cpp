@@ -28,6 +28,7 @@
 
 #include <QtGui/private/qrhi_p.h>
 #include <QtGui/qtransform.h>
+#include <QtGui/qwindow.h>
 #if (defined(Q_OS_ANDROID) || defined(Q_OS_WIN)) && QT_CONFIG(opengl)
 #include <QtGui/qopenglcontext.h>
 #endif
@@ -471,8 +472,9 @@ struct QuadBlock {
     static constexpr quint32 InvalidRoot = std::numeric_limits<quint32>::max();
     static constexpr float MaxCoordinate = 0x1p20f;
 
+    static constexpr float Limit = std::numeric_limits<float>::max();
     quint32 root = InvalidRoot;
-    float left = 0, top = 0, right = 0, bottom = 0;
+    float left = Limit, top = Limit, right = -Limit, bottom = -Limit;
 
     static bool translation(const float *m)
     {
@@ -490,25 +492,16 @@ struct QuadBlock {
                 ? 1.5f / std::max(0.001f, prim.extra[2]) : 0;
         const float x = prim.rect[0] + state.xform[12];
         const float y = prim.rect[1] + state.xform[13];
-        const float l = x + std::min(0.f, prim.rect[2]) - pad;
-        const float r = x + std::max(0.f, prim.rect[2]) + pad;
-        const float t = y + std::min(0.f, prim.rect[3]) - pad;
-        const float b = y + std::max(0.f, prim.rect[3]) + pad;
-        if (root == InvalidRoot) {
-            *this = { state.rootIndex, l, t, r, b };
-        } else {
-            left = std::min(left, l);
-            top = std::min(top, t);
-            right = std::max(right, r);
-            bottom = std::max(bottom, b);
-        }
+        root = state.rootIndex;
+        left = std::min(left, x + std::min(0.f, prim.rect[2]) - pad);
+        top = std::min(top, y + std::min(0.f, prim.rect[3]) - pad);
+        right = std::max(right, x + std::max(0.f, prim.rect[2]) + pad);
+        bottom = std::max(bottom, y + std::max(0.f, prim.rect[3]) + pad);
         return true;
     }
 
     bool outside(const float *matrix, const float *view) const
     {
-        if (!translation(matrix))
-            return false;
         const auto offscreen = [](float a, float b, float offset, float scale, float bias) {
             constexpr float guard = 4;
             const float start = (a + offset - guard) * scale + bias;
@@ -554,6 +547,7 @@ struct OpaqueInterior {
 #endif
 
 struct RendererData {
+    bool retryRequested = false;
     QList<quint32> passFormat;
     static constexpr quint32 UniformCacheLimit = 256 * 1024;
     QByteArray uniforms;
@@ -660,6 +654,11 @@ struct DeferredQuadPipelines : RendererData {
 };
 
 thread_local std::unordered_map<const Renderer *, DeferredQuadPipelines> deferredQuadPipelines;
+
+bool &frameRetryRequested(const Renderer *renderer, bool gles)
+{
+    return gles ? glesRecords[renderer].retryRequested : deferredQuadPipelines[renderer].retryRequested;
+}
 
 bool canDeferQuadPipelines(const QRhi *rhi)
 {
@@ -1677,6 +1676,12 @@ static bool isInternalRect(const QSGNode &node)
             && typeid(node) == typeid(QSGDefaultInternalRectangleNode);
 }
 
+static bool isStandaloneSmoothMesh(const QSGGeometryNode &node)
+{
+    const auto *material = node.activeMaterial();
+    return material && typeid(*material) == typeid(QSGSmoothColorMaterial) && !isInternalRect(node);
+}
+
 static void queueStructuralUpdate(std::vector<QSGNode *> &pending,
                                   QSet<QSGGeometryNode *> &dirtyGeometry, bool &structural)
 {
@@ -1813,8 +1818,7 @@ void Renderer::destroyGpuResources()
 {
     if (m_shared->cullTableOwner == this)
         m_shared->cullTableOwner = nullptr;
-    m_opaquePipeline = nullptr;
-    m_alphaPipeline = nullptr;
+    m_opaquePipeline = m_alphaPipeline = nullptr;
     for (TextureSet &set : m_textureSets)
         releaseTextureSet(set);
     m_textureSets.clear();
@@ -2949,7 +2953,7 @@ quint32 Renderer::pushClip(QSGClipNode *clip, const BuildContext &ctx)
     rec.node = clip;
     rec.rectangular = clip->isRectangular();
 
-    for (quint32 slot = ctx.rootSlot; slot != 0; slot = m_roots[slot].parentSlot)
+    for (quint32 slot = ctx.rootSlot; slot && !m_roots[slot].hasClipsBelow; slot = m_roots[slot].parentSlot)
         m_roots[slot].hasClipsBelow = true;
 
     const quint32 index = quint32(m_clips.size());
@@ -3049,9 +3053,8 @@ bool Renderer::resolvePatchedClips(bool rootsChanged)
     const QMatrix4x4 proj = projectionMatrixWithNativeNDC(0);
     const QMatrix4x4 invProj = proj.inverted();
     for (size_t i = 0; i < m_clips.size(); ++i) {
-        const bool moved = full || (m_anyClipPatched && m_clipPatched[i])
-                || (rootsChanged && m_rootChanged[m_clips[i].rootIndex]);
-        if (moved) {
+        if (full || (m_anyClipPatched && m_clipPatched[i])
+                || (rootsChanged && m_rootChanged[m_clips[i].rootIndex])) {
             if (!resolveClip(i, deviceRect, proj, invProj))
                 return false;
             if (!full)
@@ -3487,7 +3490,7 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
 
             built.clear();
             const QMatrix4x4 abs = m_roots[ctx.rootSlot].abs * ctx.local;
-            if (forceSlow || !buildPrimsForNode(gn, abs, rub, &built)) {
+            if (forceSlow || isStandaloneSmoothMesh(*gn) || !buildPrimsForNode(gn, abs, rub, &built)) {
                 if (m_structuralWalk) {
                     m_structuralAbort = true;
                     return;
@@ -3939,11 +3942,9 @@ void Renderer::buildArenaIndirectData()
         for (quint32 primIndex : std::span(m_order).subspan(run.base, run.count)) {
             const ArenaRef &ref = m_arenaRefs[primIndex];
             const bool indexed = ref.indexCount > 0;
-            if (!span || span->indexed != indexed) {
+            if (!span || span->indexed != indexed)
                 span = &m_arenaSpans.emplace_back(quint32(m_arenaIndirectData.size()), 0u, indexed,
                                                  run.arenaFamily, run.arenaTopology);
-                ++run.arenaSpanCount;
-            }
             if (indexed)
                 append(QRhiIndexedIndirectDrawCommand
                         { ref.indexCount, 1, ref.firstIndex, qint32(ref.firstVertex), primIndex });
@@ -3951,6 +3952,7 @@ void Renderer::buildArenaIndirectData()
                 append(QRhiIndirectDrawCommand { ref.vertexCount, 1, ref.firstVertex, primIndex });
             ++span->count;
         }
+        run.arenaSpanCount = quint32(m_arenaSpans.size()) - run.firstArenaSpan;
     }
 }
 
@@ -4209,8 +4211,8 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
     switch (node->type()) {
     case QSGNode::TransformNodeType: {
         QSGTransformNode *t = static_cast<QSGTransformNode *>(node);
-        if (const auto it = m_nodeToRootSlot.constFind(t); it != m_nodeToRootSlot.cend()) {
-            patchRootMatrix(it.value(), local * t->matrix());
+        if (const quint32 slot = m_nodeToRootSlot.value(t, 0)) {
+            patchRootMatrix(slot, local * t->matrix());
             childLocal = &combined;
         } else if (!t->matrix().isIdentity()) {
             combined = local * t->matrix();
@@ -4366,7 +4368,7 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     });
 
     QVarLengthArray<BuiltPrim, 16> built;
-    if (!buildPrimsForNode(gn, abs, rub, &built))
+    if (isStandaloneSmoothMesh(*gn) || !buildPrimsForNode(gn, abs, rub, &built))
         return false;
     if (quint32(built.size()) > span.capacity) {
         m_slackNodes.insert(gn);
@@ -4573,8 +4575,8 @@ void Renderer::applyIncrementalUpdates(QRhiResourceUpdateBatch *rub)
 
         if (node->type() == QSGNode::TransformNodeType) {
             auto *transform = static_cast<QSGTransformNode *>(node);
-            if (const auto rootIt = m_nodeToRootSlot.constFind(transform); rootIt != m_nodeToRootSlot.cend()) {
-                patchRootMatrix(rootIt.value(), last.local * transform->matrix());
+            if (const quint32 slot = m_nodeToRootSlot.value(transform, 0)) {
+                patchRootMatrix(slot, last.local * transform->matrix());
                 continue;
             }
             if (patchFlatQuadTransform(transform, last.local, last.opacity))
@@ -4698,7 +4700,12 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
 
     const quint64 orderBytes = quint64(m_order.size()) * sizeof(quint32);
     const quint64 orderBufferBytes = m_shared->bindlessLayout ? ((orderBytes + 15) & ~quint64(15)) : orderBytes;
-    auto resetOnFailure = qScopeGuard([this] { releaseCachedResources(); });
+    auto resetOnFailure = qScopeGuard([this, gles] {
+        const bool retried = frameRetryRequested(this, gles);
+        releaseCachedResources();
+        if (retried)
+            frameRetryRequested(this, gles) = true;
+    });
     bool srbInvalid = false;
     const auto ensureUniform = [&](QRhiBuffer *&buf, bool isStatic) {
         return ensureBufferCapacity(m_rhi, buf, isStatic ? QRhiBuffer::Static : QRhiBuffer::Dynamic,
@@ -4718,11 +4725,9 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         bool changed = false;
         if (!ensureBufferCapacity(m_rhi, buf, QRhiBuffer::Static, usage, count * stride, changed))
             return false;
-        if (changed) {
-            srbInvalid |= usage == QRhiBuffer::StorageBuffer;
-            if (count)
-                dirty.add(0, quint32(count - 1));
-        }
+        srbInvalid |= changed && usage == QRhiBuffer::StorageBuffer;
+        if (changed && count)
+            dirty.add(0, quint32(count - 1));
         return true;
     };
     if (!ensureData(m_primBuf, m_dirtyPrims, m_prims.size(), sizeof(PrimRecord))
@@ -4773,7 +4778,10 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
                 || !ensureUniform(m_cullUbuf, m_shared->cullTable)
                 || !storage(m_cullScratchBuf, orderBytes)
                 || !storage(m_cullChunkBuf, quint64(m_cullChunkCount) * sizeof(quint32))) {
-            return false;
+            if (m_shared->cullTableOwner == this)
+                m_shared->cullTableOwner = nullptr;
+            m_cullEnabled = m_cullActive = m_hasCullableRuns = false;
+            m_textureSetSrbsDirty = true;
         }
     }
     if (!ensureData(m_clipBuf, m_dirtyClips, m_resolvedClips.size(), sizeof(ResolvedClip))
@@ -5190,16 +5198,14 @@ bool Renderer::updateBindlessPage(TextureSet &set, bool buffersChanged)
     }
 
     QVarLengthArray<QRhiTexture *, 32> textures;
-    const auto &entries = set.entries;
+    const std::span<const TexRef> entries(set.entries);
     const auto upload = [&](int first, int end) {
-        textures.clear();
-        textures.reserve(end - first);
-        for (int i = first; i < end; ++i)
-            textures.append(entries[i].texture);
+        textures.resize(end - first);
+        std::ranges::transform(entries.subspan(first, end - first), textures.begin(), &TexRef::texture);
         return set.srb->updateResourceArray(7, page.textureRange.x() + first,
                                             textures.size(), textures.constData());
     };
-    if (assigned) {
+    if (assigned || page.dirtySlots.size() == count) {
         if (count && !upload(0, count))
             return false;
     } else {
@@ -5406,8 +5412,7 @@ bool Renderer::ensurePipelines()
             if (resolveDemand()) {
                 if (!startup->active && !startup->required && !startup->subpixelRequired && !startup->arenaRequired)
                     qCDebug(lcGpuRenderer, "no built-in quad pipelines needed for slow-only scene");
-                startup->active = true;
-                startup->resolved = true;
+                startup->active = startup->resolved = true;
                 m_subpixelPipelinesResolved = true;
                 m_pipelineRpDesc = rt.rpDesc;
                 m_pipelineSampleCount = sampleCount;
@@ -5416,13 +5421,11 @@ bool Renderer::ensurePipelines()
             startup->failed = true;
             m_pipelineRpDesc = nullptr;
         }
-        startup->active = false;
-        startup->resolved = false;
+        startup->active = startup->resolved = false;
         m_opaqueNoClipPipeline = m_alphaNoClipPipeline = nullptr;
     }
 
-    m_opaquePipeline = nullptr;
-    m_alphaPipeline = nullptr;
+    m_opaquePipeline = m_alphaPipeline = nullptr;
     m_subpixelPipelinesResolved = false;
 
     if (gles) {
@@ -5563,10 +5566,8 @@ bool Renderer::prepareFrame(QRhiResourceUpdateBatch *rub)
 
 void Renderer::buildArenaSpanIcbs(QRhiCommandBuffer *cb, QRhiResourceUpdateBatch **rub)
 {
-    if (!m_arenaIcbEnabled || !m_sceneReady || m_tiledThisFrame || m_arenaSpans.empty())
-        return;
-
-    if (!m_arenaIcbsStale && m_arenaSpanIcbs.size() >= m_arenaSpans.size())
+    if (!m_arenaIcbEnabled || !m_sceneReady || m_tiledThisFrame || m_arenaSpans.empty()
+            || (!m_arenaIcbsStale && m_arenaSpanIcbs.size() >= m_arenaSpans.size()))
         return;
     m_arenaIcbsStale = false;
     if (m_arenaSpanIcbs.size() < m_arenaSpans.size())
@@ -5912,8 +5913,6 @@ void Renderer::render()
 
     QRhiResourceUpdateBatch *rub = m_rhi->nextResourceUpdateBatch();
     prepareFrame(rub);
-    const qint64 prepareUs = logFrames ? timer.nsecsElapsed() / 1000 : 0;
-
     const qint64 t0 = logFrames ? timer.nsecsElapsed() : 0;
     rub = recordCullPass(rt.cb, rub);
     buildArenaSpanIcbs(rt.cb, &rub);
@@ -5931,6 +5930,13 @@ void Renderer::render()
         const QRhiViewport viewport(vr.x(), deviceRect().bottom() - vr.bottom(),
                                     vr.width(), vr.height());
         recordDraws(rt.cb, viewport, bound);
+    } else if (!m_order.empty() && rt.multiViewCount < 2
+               && rt.rt->resourceType() == QRhiResource::SwapChainRenderTarget && !m_rhi->isDeviceLost()) {
+        auto *sc = static_cast<QRhiSwapChainRenderTarget *>(rt.rt)->swapChain();
+        if (sc && sc->window() && !std::exchange(frameRetryRequested(this, usesGlesRecords(m_rhi)), true)) {
+            qCWarning(lcGpuRenderer, "Scene preparation failed; requesting one redraw");
+            QMetaObject::invokeMethod(sc->window(), &QWindow::requestUpdate, Qt::QueuedConnection);
+        }
     }
 
     if (m_renderPassRecordingCallbacks.end)
@@ -5946,7 +5952,8 @@ void Renderer::render()
                 "gpu=%.0fus",
                 m_prims.size(), m_runs.size(), m_arenaSpans.size(),
                 (m_arenaIcbEnabled && !m_arenaSpanIcbs.empty()) ? 1 : 0, m_textureSets.size(),
-                qint64(m_shared->graphicsTables.size()), bound.count, m_clips.size(), m_roots.size(), wasFullRebuild, prepareUs, (t1 - t0) / 1000,
+                qint64(m_shared->graphicsTables.size()), bound.count, m_clips.size(), m_roots.size(),
+                wasFullRebuild, t0 / 1000, (t1 - t0) / 1000,
                 (t2 - t1) / 1000, m_cullThisFrame ? 1 : 0, m_tiledThisFrame ? 1 : 0,
                 rt.cb->lastCompletedGpuTime() * 1e6);
     }
@@ -5983,18 +5990,24 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
         else if (const auto it = deferredQuadPipelines.find(this); it != deferredQuadPipelines.end())
             blocks = it->second.blocks;
     }
+    quint32 lastRoot = QuadBlock::InvalidRoot;
+    const float *translation = nullptr;
     const auto hidden = [&](quint32 index) {
         const quint32 k = index / QuadBlock::Size;
         if (k >= blocks.size())
             return false;
         const auto &block = blocks[k];
-        return block.root < m_roots.size()
-                && block.outside(m_roots[block.root].abs.constData(), m_viewDataCache);
+        if (block.root != lastRoot) {
+            lastRoot = block.root;
+            const float *m = lastRoot < m_roots.size() ? m_roots[lastRoot].abs.constData() : nullptr;
+            translation = m && QuadBlock::translation(m) ? m : nullptr;
+        }
+        return translation && block.outside(translation, m_viewDataCache);
     };
 #endif
     quint32 activeStencil = ClipNone;
     int lastStencilRef = 0;
-    int boundArenaIndexFormat = -1;
+    std::optional<ArenaFamily> boundArena;
     for (size_t i = 0; i < m_runs.size(); ++i) {
 #if defined(Q_OS_ANDROID)
         Run run = m_runs[i];
@@ -6003,8 +6016,7 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
 #endif
         if (run.slow) {
             bound.pipeline = nullptr;
-            for (quint32 j = 0; j < run.count; ++j) {
-                const quint32 primIndex = m_order[run.base + j];
+            for (quint32 primIndex : std::span(m_order).subspan(run.base, run.count)) {
                 const SlowElement &e = m_slowElems[m_primSlow[primIndex]];
                 const quint32 clip = e.stencil ? m_states[e.stateIndex].clipIndex : activeStencil;
                 if (clip != activeStencil) {
@@ -6027,7 +6039,7 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
                 }
             }
             viewportSet = false;
-            boundArenaIndexFormat = -1;
+            boundArena.reset();
         } else if (run.arenaTopology == ArenaTopology::None) {
 #if defined(Q_OS_ANDROID)
             if (!blocks.empty()) {
@@ -6071,13 +6083,12 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
             const int famIdx = int(run.arenaFamily);
             const int topoIdx = run.arenaTopology == ArenaTopology::TriangleStrip ? 0 : 1;
             bindRun(run, m_arenaPipelines[famIdx][topoIdx][run.opaque][!run.hasClips]);
-            const QRhiCommandBuffer::IndexFormat indexFormat = arenaIndexFormatFor(run.arenaFamily);
-            if (boundArenaIndexFormat != int(indexFormat)) {
+            if (boundArena != run.arenaFamily) {
                 const QRhiCommandBuffer::VertexInput vin[] = {
                     { m_arenaVbuf, 0 }, { m_arenaInstanceBuf, 0 }
                 };
-                cb->setVertexInput(0, 2, vin, m_arenaIbuf, 0, indexFormat);
-                boundArenaIndexFormat = int(indexFormat);
+                cb->setVertexInput(0, 2, vin, m_arenaIbuf, 0, arenaIndexFormatFor(run.arenaFamily));
+                boundArena = run.arenaFamily;
             }
             if (run.arenaSpanCount > 0) {
                 for (quint32 s = 0; s < run.arenaSpanCount; ++s) {
@@ -6093,8 +6104,7 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
                                          sizeof(QRhiIndirectDrawCommand));
                 }
             } else {
-                for (quint32 j = 0; j < run.count; ++j) {
-                    const quint32 primIndex = m_order[run.base + j];
+                for (quint32 primIndex : std::span(m_order).subspan(run.base, run.count)) {
                     const ArenaRef &ref = m_arenaRefs[primIndex];
                     if (ref.indexCount > 0)
                         cb->drawIndexed(ref.indexCount, 1, ref.firstIndex,
