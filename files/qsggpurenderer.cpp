@@ -56,6 +56,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <tuple>
 #include <typeinfo>
@@ -543,6 +544,9 @@ struct GlesVertexRecords {
     bool sceneIsCompact = false;
     bool compactProgramsFailed = false;
     bool storageStale = false;
+    bool clipStorageStale = false;
+
+    bool scissorOnly() const { return usesScissor && shaderClipRuns.isEmpty(); }
 
     void classifyMaterials(std::span<const quint32> order, std::span<const PrimRecord> prims,
                            std::span<const quint8> opaque)
@@ -2501,6 +2505,26 @@ void Renderer::prepareSlowElements(QRhiResourceUpdateBatch *rub)
     }
 }
 
+static bool ensureStencilBindings(QRhi *rhi, QRhiBuffer *&ubuf, QRhiShaderResourceBindings *&srb,
+                                  bool &dirty, quint32 bytes)
+{
+    if (!ensureBufferCapacity(rhi, ubuf, QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, bytes, dirty))
+        return false;
+    if (srb && !dirty)
+        return true;
+    if (!srb)
+        srb = rhi->newShaderResourceBindings();
+    srb->setBindings({ QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(
+            0, QRhiShaderResourceBinding::VertexStage, ubuf, 64) });
+    if (!srb->create()) {
+        qCWarning(lcGpuRenderer, "Failed to create stencil clip srb");
+        deleteAndNull(srb);
+        return false;
+    }
+    dirty = false;
+    return true;
+}
+
 void Renderer::prepareStencilChains(QRhiResourceUpdateBatch *rub)
 {
     if (m_clips.empty())
@@ -2536,9 +2560,27 @@ void Renderer::prepareStencilChains(QRhiResourceUpdateBatch *rub)
         }
         std::reverse(recs.begin(), recs.end());
 
-        if (recs.isEmpty() || recs.size() > 255 - refCounter) {
-            qCWarning(lcGpuRenderer, "Invalid or exhausted stencil clip references");
+        constexpr int maxRef = std::numeric_limits<quint8>::max();
+        if (recs.isEmpty() || recs.size() > maxRef) {
+            qCWarning(lcGpuRenderer, "Invalid stencil clip depth: %d", int(recs.size()));
             continue;
+        }
+        if (recs.size() > maxRef - refCounter) {
+            if (!m_stencilChains.contains(ClipNone)) {
+                QSGGeometry triangle(QSGGeometry::defaultAttributes_Point2D(), 3);
+                triangle.setDrawingMode(QSGGeometry::DrawTriangles);
+                StencilDrawCall reset;
+                reset.ps = stencilPipelineFor(&triangle, true);
+                if (!reset.ps)
+                    continue;
+                constexpr float vertices[] = { -1, -1, 3, -1, -1, 3 };
+                reset.vertexCount = 3;
+                reset.stencilRef = 0;
+                reset.vbufOffset = appendBytes(vdata, vertices, sizeof(vertices), 4);
+                reset.ubufOffset = appendBytes(udata, QMatrix4x4().constData(), 16 * sizeof(float), ubufAlign);
+                m_stencilChains[ClipNone].draws.append(reset);
+            }
+            refCounter = 0;
         }
         const int base = refCounter + 1;
         for (int j = 0; j < recs.size(); ++j) {
@@ -2570,52 +2612,20 @@ void Renderer::prepareStencilChains(QRhiResourceUpdateBatch *rub)
     if (udata.empty())
         return;
 
-    const auto ensureDynBuffer = [this](QRhiBuffer **buf, QRhiBuffer::UsageFlags usage,
-                                        quint32 needed) {
-        if (needed == 0)
-            return true;
-        if (!*buf || (*buf)->size() < needed) {
-            delete *buf;
-            *buf = m_rhi->newBuffer(QRhiBuffer::Dynamic, usage, qMax(needed, 256u));
-            if (!(*buf)->create()) {
-                delete *buf;
-                *buf = nullptr;
-                return false;
-            }
-            if (usage.testFlag(QRhiBuffer::UniformBuffer))
-                m_stencilSrbDirty = true;
-        }
-        return true;
-    };
-    if (!ensureDynBuffer(&m_stencilVbuf, QRhiBuffer::VertexBuffer, quint32(vdata.size()))
-            || !ensureDynBuffer(&m_stencilIbuf, QRhiBuffer::IndexBuffer, quint32(idata.size()))
-            || !ensureDynBuffer(&m_stencilUbuf, QRhiBuffer::UniformBuffer, quint32(udata.size()))) {
-        qCWarning(lcGpuRenderer, "Failed to create stencil clip buffers");
+    bool changed = false;
+    if (!ensureBufferCapacity(m_rhi, m_stencilVbuf, QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer,
+                              quint32(vdata.size()), changed)
+            || (!idata.empty() && !ensureBufferCapacity(m_rhi, m_stencilIbuf, QRhiBuffer::Dynamic,
+                                                       QRhiBuffer::IndexBuffer, quint32(idata.size()), changed))
+            || !ensureStencilBindings(m_rhi, m_stencilUbuf, m_stencilSrb, m_stencilSrbDirty, quint32(udata.size()))) {
         m_stencilChains.clear();
         return;
     }
 
-    if (!vdata.empty())
-        rub->updateDynamicBuffer(m_stencilVbuf, 0, quint32(vdata.size()), vdata.data());
+    rub->updateDynamicBuffer(m_stencilVbuf, 0, quint32(vdata.size()), vdata.data());
     if (!idata.empty())
         rub->updateDynamicBuffer(m_stencilIbuf, 0, quint32(idata.size()), idata.data());
-    if (!udata.empty())
-        rub->updateDynamicBuffer(m_stencilUbuf, 0, quint32(udata.size()), udata.data());
-
-    if (!m_stencilSrb || m_stencilSrbDirty) {
-        if (!m_stencilSrb)
-            m_stencilSrb = m_rhi->newShaderResourceBindings();
-        m_stencilSrb->setBindings({ QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(
-                0, QRhiShaderResourceBinding::VertexStage, m_stencilUbuf, 64) });
-        if (!m_stencilSrb->create()) {
-            qCWarning(lcGpuRenderer, "Failed to create stencil clip srb");
-            delete m_stencilSrb;
-            m_stencilSrb = nullptr;
-            m_stencilChains.clear();
-            return;
-        }
-        m_stencilSrbDirty = false;
-    }
+    rub->updateDynamicBuffer(m_stencilUbuf, 0, quint32(udata.size()), udata.data());
 }
 
 QRhiGraphicsPipeline *Renderer::stencilPipelineFor(const QSGGeometry *g, bool first)
@@ -2639,22 +2649,8 @@ QRhiGraphicsPipeline *Renderer::stencilPipelineFor(const QSGGeometry *g, bool fi
     }
     if (!m_shared->stencilVs.isValid() || !m_shared->stencilFs.isValid())
         return nullptr;
-    if (!m_stencilSrb) {
-        if (!m_stencilUbuf) {
-            std::unique_ptr<QRhiBuffer> ubuf(
-                    m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, 256));
-            if (!ubuf->create())
-                return nullptr;
-            m_stencilUbuf = ubuf.release();
-        }
-        std::unique_ptr<QRhiShaderResourceBindings> srb(m_rhi->newShaderResourceBindings());
-        srb->setBindings({ QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(
-                0, QRhiShaderResourceBinding::VertexStage, m_stencilUbuf, 64) });
-        if (!srb->create())
-            return nullptr;
-        m_stencilSrb = srb.release();
-        m_stencilSrbDirty = false;
-    }
+    if (!m_stencilSrb && !ensureStencilBindings(m_rhi, m_stencilUbuf, m_stencilSrb, m_stencilSrbDirty, 64))
+        return nullptr;
 
     ps = m_rhi->newGraphicsPipeline();
     ps->setFlags(QRhiGraphicsPipeline::UsesStencilRef);
@@ -2880,28 +2876,23 @@ bool Renderer::resolveClip(size_t i, const QRect &deviceRect, const QMatrix4x4 &
 
 bool Renderer::resolveClips()
 {
-    m_resolvedClips.resize(m_clips.size());
-    m_resolvedClipDeviceRects.resize(m_clips.size());
-    const QRect deviceRect = this->deviceRect();
-    const QMatrix4x4 proj = projectionMatrixWithNativeNDC(0);
-    const QMatrix4x4 invProj = proj.inverted();
-    for (size_t i = 0; i < m_clips.size(); ++i) {
-        if (!resolveClip(i, deviceRect, proj, invProj))
-            return false;
-    }
     m_clipsNeedResolveUpload = true;
-    return true;
+    return resolvePatchedClips(false);
 }
 
 bool Renderer::resolvePatchedClips(bool rootsChanged)
 {
-    if (m_resolvedClips.size() != m_clips.size())
-        return resolveClips();
+    const bool full = m_clipsNeedResolveUpload || m_resolvedClips.size() != m_clips.size();
+    if (full) {
+        m_resolvedClips.resize(m_clips.size());
+        m_resolvedClipDeviceRects.resize(m_clips.size());
+        m_clipsNeedResolveUpload = true;
+    }
     const QRect deviceRect = this->deviceRect();
     const QMatrix4x4 proj = projectionMatrixWithNativeNDC(0);
     const QMatrix4x4 invProj = proj.inverted();
     for (size_t i = 0; i < m_clips.size(); ++i) {
-        const bool moved = (m_anyClipPatched && m_clipPatched[i])
+        const bool moved = full || (m_anyClipPatched && m_clipPatched[i])
                 || (rootsChanged && m_rootChanged[m_clips[i].rootIndex]);
         if (!moved) {
             const auto &c = m_clips[i];
@@ -2911,7 +2902,8 @@ bool Renderer::resolvePatchedClips(bool rootsChanged)
         }
         if (!resolveClip(i, deviceRect, proj, invProj))
             return false;
-        m_dirtyClips.add(quint32(i));
+        if (!full)
+            m_dirtyClips.add(quint32(i));
     }
     return true;
 }
@@ -3209,226 +3201,216 @@ void Renderer::assignIncrementalZ()
     }
 }
 
-void Renderer::buildSceneFromNode(QSGNode *node, BuildContext ctx, QRhiResourceUpdateBatch *rub)
+void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResourceUpdateBatch *rub)
 {
-    if (node->isSubtreeBlocked()) {
-        qCDebug(lcGpuRenderer, "blocked subtree at %p type %d", (void *) node, int(node->type()));
-        return;
-    }
+    QVarLengthArray<BuiltPrim, 16> built;
+    const auto visit = [this, rub, &built](this const auto &self, QSGNode *node, BuildContext ctx) -> void {
+        if (node->isSubtreeBlocked()) {
+            qCDebug(lcGpuRenderer, "blocked subtree at %p type %d", (void *) node, int(node->type()));
+            return;
+        }
 
-    switch (node->type()) {
-    case QSGNode::TransformNodeType: {
-        QSGTransformNode *t = static_cast<QSGTransformNode *>(node);
-        if (m_promotedRoots.contains(t)) {
-            quint32 slot;
-            const auto rit = m_nodeToRootSlot.constFind(t);
-            if (rit != m_nodeToRootSlot.constEnd()) {
-                slot = rit.value();
+        switch (node->type()) {
+        case QSGNode::TransformNodeType: {
+            QSGTransformNode *t = static_cast<QSGTransformNode *>(node);
+            if (m_promotedRoots.contains(t)) {
+                const auto [it, inserted] = m_nodeToRootSlot.tryEmplace(t, quint32(m_roots.size()));
+                const quint32 slot = it.value();
                 if (ctx.rootSlot > slot) {
                     m_structuralAbort = true;
                     return;
                 }
-                RootInfo &root = m_roots[slot];
+                RootInfo &root = inserted ? m_roots.emplace_back() : m_roots[slot];
+                root.node = t;
                 root.parentSlot = ctx.rootSlot;
                 root.hasClipsBelow = false;
                 root.local = ctx.local * t->matrix();
+                root.lastVisit = m_walkGeneration;
                 const QMatrix4x4 abs = m_roots[ctx.rootSlot].abs * root.local;
                 ctx.rootScaleChanged = false;
-                if (abs != root.abs) {
-                    ctx.rootScaleChanged = !sameScale(abs, root.abs);
+                if (inserted || abs != root.abs) {
+                    ctx.rootScaleChanged = !inserted && !sameScale(abs, root.abs);
                     root.abs = abs;
                     m_dirtyRoots.add(slot);
                 }
-                root.lastVisit = m_walkGeneration;
-            } else {
-                RootInfo root;
-                root.node = t;
-                root.parentSlot = ctx.rootSlot;
-                root.local = ctx.local * t->matrix();
-                root.abs = m_roots[ctx.rootSlot].abs * root.local;
-                root.lastVisit = m_walkGeneration;
-                slot = quint32(m_roots.size());
-                m_roots.push_back(root);
-                m_nodeToRootSlot.insert(t, slot);
-                m_dirtyRoots.add(slot);
-                ctx.rootScaleChanged = false;
-            }
-            ctx.rootSlot = slot;
-            ctx.local = QMatrix4x4();
-        } else if (!t->matrix().isIdentity()) {
-            ctx.local = ctx.local * t->matrix();
-        }
-        break;
-    }
-    case QSGNode::OpacityNodeType:
-        ctx.opacity *= static_cast<QSGOpacityNode *>(node)->opacity();
-        break;
-    case QSGNode::ClipNodeType:
-        ctx.clipIndex = pushClip(static_cast<QSGClipNode *>(node), ctx);
-        break;
-    case QSGNode::GeometryNodeType: {
-        QSGGeometryNode *gn = static_cast<QSGGeometryNode *>(node);
-        if (ctx.clipIndex == ClipUnsupported || ctx.opacity < 0.001f) {
-            if (ctx.clipIndex == ClipUnsupported) {
-                qCDebug(lcGpuRenderer, "skip: geometry node %p under unsupported clip", (void *) gn);
-                ++m_skippedNodes;
-            } else {
-                m_opacityCulledNodes.insert(gn);
+                ctx.rootSlot = slot;
+                ctx.local = QMatrix4x4();
+            } else if (!t->matrix().isIdentity()) {
+                ctx.local = ctx.local * t->matrix();
             }
             break;
         }
-        const bool forceSlow = ctx.clipIndex != ClipNone
-                && m_clipChainHasNonRect[ctx.clipIndex];
-
-        if (m_structuralWalk) {
-            const auto it = m_nodeToPrim.find(gn);
-            if (it != m_nodeToPrim.end() && !forceSlow && !m_dirtyPrimNodes.contains(gn)) {
-                PrimSpan &span = it.value();
-                span.lastVisit = m_walkGeneration;
-                NodeStateRecord &state = m_states[span.stateIndex];
-                const bool rootChanged = state.rootIndex != ctx.rootSlot;
-                const bool xformChanged = rootChanged
-                        || memcmp(state.xform, ctx.local.constData(), 16 * sizeof(float)) != 0;
-                const bool scaleChanged = ctx.rootScaleChanged || rootChanged
-                        || (xformChanged && stateChangeAffectsScale(
-                                m_prims[span.firstPrim].kindTex & 0xffu, state.xform,
-                                ctx.local));
-                if (xformChanged || state.opacity != ctx.opacity
-                        || state.clipIndex != ctx.clipIndex) {
-                    memcpy(state.xform, ctx.local.constData(), 16 * sizeof(float));
-                    state.opacity = ctx.opacity;
-                    state.clipIndex = ctx.clipIndex;
-                    state.rootIndex = ctx.rootSlot;
-                    m_dirtyStates.add(span.stateIndex);
-                    for (quint32 p = span.firstPrim; p < span.firstPrim + span.primCount; ++p) {
-                        const bool baseOpaque = m_prims[p].kindTex & (1u << 12);
-                        m_primIsOpaque[p] = baseOpaque && ctx.opacity > 0.999f ? 1 : 0;
-                    }
+        case QSGNode::OpacityNodeType:
+            ctx.opacity *= static_cast<QSGOpacityNode *>(node)->opacity();
+            break;
+        case QSGNode::ClipNodeType:
+            ctx.clipIndex = pushClip(static_cast<QSGClipNode *>(node), ctx);
+            break;
+        case QSGNode::GeometryNodeType: {
+            QSGGeometryNode *gn = static_cast<QSGGeometryNode *>(node);
+            if (ctx.clipIndex == ClipUnsupported || ctx.opacity < 0.001f) {
+                if (ctx.clipIndex == ClipUnsupported) {
+                    qCDebug(lcGpuRenderer, "skip: geometry node %p under unsupported clip", (void *) gn);
+                    ++m_skippedNodes;
+                } else {
+                    m_opacityCulledNodes.insert(gn);
                 }
-                if (scaleChanged)
-                    refreshScaleDependentPrims(gn, span, ctx.local);
-                for (quint32 i = 0; i < span.capacity; ++i)
-                    m_paintOrder.push_back(span.firstPrim + i);
                 break;
             }
-            if (forceSlow) {
-                m_structuralAbort = true;
-                return;
-            }
-            if (it != m_nodeToPrim.end()) {
-                freeSpan(it.value());
-                m_nodeToPrim.erase(it);
-            }
-        }
+            const bool forceSlow = ctx.clipIndex != ClipNone
+                    && m_clipChainHasNonRect[ctx.clipIndex];
 
-        QVarLengthArray<BuiltPrim, 16> built;
-        const QMatrix4x4 abs = m_roots[ctx.rootSlot].abs * ctx.local;
-        if (forceSlow || !buildPrimsForNode(gn, abs, rub, &built)) {
+            if (m_structuralWalk) {
+                const auto it = m_nodeToPrim.find(gn);
+                if (it != m_nodeToPrim.end() && !forceSlow && !m_dirtyPrimNodes.contains(gn)) {
+                    PrimSpan &span = it.value();
+                    span.lastVisit = m_walkGeneration;
+                    NodeStateRecord &state = m_states[span.stateIndex];
+                    const bool rootChanged = state.rootIndex != ctx.rootSlot;
+                    const bool xformChanged = rootChanged
+                            || memcmp(state.xform, ctx.local.constData(), 16 * sizeof(float)) != 0;
+                    const bool scaleChanged = ctx.rootScaleChanged || rootChanged
+                            || (xformChanged && stateChangeAffectsScale(
+                                    m_prims[span.firstPrim].kindTex & 0xffu, state.xform,
+                                    ctx.local));
+                    if (xformChanged || state.opacity != ctx.opacity
+                            || state.clipIndex != ctx.clipIndex) {
+                        memcpy(state.xform, ctx.local.constData(), 16 * sizeof(float));
+                        state.opacity = ctx.opacity;
+                        state.clipIndex = ctx.clipIndex;
+                        state.rootIndex = ctx.rootSlot;
+                        m_dirtyStates.add(span.stateIndex);
+                        for (quint32 p = span.firstPrim; p < span.firstPrim + span.primCount; ++p) {
+                            const bool baseOpaque = m_prims[p].kindTex & (1u << 12);
+                            m_primIsOpaque[p] = baseOpaque && ctx.opacity > 0.999f ? 1 : 0;
+                        }
+                    }
+                    if (scaleChanged)
+                        refreshScaleDependentPrims(gn, span, ctx.local);
+                    for (quint32 i = 0; i < span.capacity; ++i)
+                        m_paintOrder.push_back(span.firstPrim + i);
+                    break;
+                }
+                if (forceSlow) {
+                    m_structuralAbort = true;
+                    return;
+                }
+                if (it != m_nodeToPrim.end()) {
+                    freeSpan(it.value());
+                    m_nodeToPrim.erase(it);
+                }
+            }
+
+            built.clear();
+            const QMatrix4x4 abs = m_roots[ctx.rootSlot].abs * ctx.local;
+            if (forceSlow || !buildPrimsForNode(gn, abs, rub, &built)) {
+                if (m_structuralWalk) {
+                    m_structuralAbort = true;
+                    return;
+                }
+                if (!addSlowElement(gn, nullptr, ctx))
+                    ++m_skippedNodes;
+                break;
+            }
+            if (built.isEmpty())
+                break;
+
+            const NodeStateRecord state = makeStateRecord(ctx.local, ctx.opacity,
+                                                          ctx.clipIndex, ctx.rootSlot);
+            const quint32 stateIndex = allocateStateSlot();
+            m_states[stateIndex] = state;
+
+            quint32 slack = 0;
+            if (m_slackNodes.contains(gn)) {
+                bool slackable = true;
+                for (const BuiltPrim &bp : built)
+                    slackable &= bp.arenaTopology == ArenaTopology::None && !bp.baseOpaque;
+                if (slackable)
+                    slack = qBound<quint32>(8, quint32(built.size()) / 2 + 8, 64);
+            }
+
+            PrimSpan span;
+            span.primCount = quint32(built.size());
+            span.capacity = span.primCount + slack;
+            span.stateIndex = stateIndex;
+            span.firstPrim = allocatePrimSlots(span.capacity);
+            span.lastVisit = m_walkGeneration;
+            for (quint32 bi = 0; bi < span.primCount; ++bi) {
+                const BuiltPrim &bp = built[bi];
+                const quint32 p = span.firstPrim + bi;
+                PrimRecord prim = bp.prim;
+                prim.stateIndex = stateIndex;
+                prim.kindTex |= bp.baseOpaque ? (1u << 12) : 0;
+                prim.z = -1.0f;
+                m_prims[p] = prim;
+                m_primTex[p] = bp.tex;
+                m_primSet[p] = AnySet;
+                m_primIsOpaque[p] = bp.baseOpaque && ctx.opacity > 0.999f ? 1 : 0;
+                m_primIsCore[p] = bp.promotedCore ? 1 : 0;
+                m_primSlow[p] = SlowNone;
+
+                ArenaRef ref;
+                if (bp.arenaTopology != ArenaTopology::None) {
+                    ref.topology = bp.arenaTopology;
+                    ref.family = bp.arenaFamily;
+                    ref.vertexCount = bp.arenaVertexCount;
+                    ref.indexCount = bp.arenaIndexCount;
+                    writeArena<ArenaWrite::Append>(bp, ref, m_arenaVertexData, m_arenaIndexData,
+                                                   m_dirtyArenaVerts, m_dirtyArenaIndices);
+                }
+                m_arenaRefs[p] = ref;
+                if (m_structuralWalk && bp.tex.texture)
+                    assignIncrementalTextureSlot(p);
+            }
+
+            for (quint32 i = 0; i < slack; ++i) {
+                const quint32 last = span.firstPrim + span.primCount - 1;
+                const quint32 p = span.firstPrim + span.primCount + i;
+                PrimRecord placeholder = m_prims[last];
+                placeholder.rect[0] = placeholder.rect[1] = 0.0f;
+                placeholder.rect[2] = placeholder.rect[3] = 0.0f;
+                placeholder.color = 0;
+                placeholder.extra[3] = 0.0f;
+                m_prims[p] = placeholder;
+                m_primTex[p] = m_primTex[last];
+                m_primSet[p] = AnySet;
+                m_primIsOpaque[p] = 0;
+                m_primIsCore[p] = 0;
+                m_arenaRefs[p] = ArenaRef();
+                m_primSlow[p] = SlowNone;
+                if (m_structuralWalk && m_primTex[p].texture)
+                    assignIncrementalTextureSlot(p);
+            }
+            if (m_structuralWalk) {
+                m_dirtyStates.add(stateIndex);
+                m_dirtyPrims.add(span.firstPrim, span.firstPrim + span.capacity - 1);
+            }
+            for (quint32 i = 0; i < span.capacity; ++i)
+                m_paintOrder.push_back(span.firstPrim + i);
+            m_nodeToPrim.insert(gn, span);
+            break;
+        }
+        case QSGNode::RenderNodeType:
             if (m_structuralWalk) {
                 m_structuralAbort = true;
                 return;
             }
-            if (!addSlowElement(gn, nullptr, ctx))
+            if (ctx.clipIndex == ClipUnsupported
+                    || !addSlowElement(nullptr, static_cast<QSGRenderNode *>(node), ctx)) {
                 ++m_skippedNodes;
-            break;
-        }
-        if (built.isEmpty())
-            break;
-
-        const NodeStateRecord state = makeStateRecord(ctx.local, ctx.opacity,
-                                                      ctx.clipIndex, ctx.rootSlot);
-        const quint32 stateIndex = allocateStateSlot();
-        m_states[stateIndex] = state;
-
-        quint32 slack = 0;
-        if (m_slackNodes.contains(gn)) {
-            bool slackable = true;
-            for (const BuiltPrim &bp : built)
-                slackable &= bp.arenaTopology == ArenaTopology::None && !bp.baseOpaque;
-            if (slackable)
-                slack = qBound<quint32>(8, quint32(built.size()) / 2 + 8, 64);
-        }
-
-        PrimSpan span;
-        span.primCount = quint32(built.size());
-        span.capacity = span.primCount + slack;
-        span.stateIndex = stateIndex;
-        span.firstPrim = allocatePrimSlots(span.capacity);
-        span.lastVisit = m_walkGeneration;
-        for (quint32 bi = 0; bi < span.primCount; ++bi) {
-            const BuiltPrim &bp = built[bi];
-            const quint32 p = span.firstPrim + bi;
-            PrimRecord prim = bp.prim;
-            prim.stateIndex = stateIndex;
-            prim.kindTex |= bp.baseOpaque ? (1u << 12) : 0;
-            prim.z = -1.0f;
-            m_prims[p] = prim;
-            m_primTex[p] = bp.tex;
-            m_primSet[p] = AnySet;
-            m_primIsOpaque[p] = bp.baseOpaque && ctx.opacity > 0.999f ? 1 : 0;
-            m_primIsCore[p] = bp.promotedCore ? 1 : 0;
-            m_primSlow[p] = SlowNone;
-
-            ArenaRef ref;
-            if (bp.arenaTopology != ArenaTopology::None) {
-                ref.topology = bp.arenaTopology;
-                ref.family = bp.arenaFamily;
-                ref.vertexCount = bp.arenaVertexCount;
-                ref.indexCount = bp.arenaIndexCount;
-                writeArena<ArenaWrite::Append>(bp, ref, m_arenaVertexData, m_arenaIndexData,
-                                               m_dirtyArenaVerts, m_dirtyArenaIndices);
             }
-            m_arenaRefs[p] = ref;
-            if (m_structuralWalk && bp.tex.texture)
-                assignIncrementalTextureSlot(p);
+            break;
+        default:
+            break;
         }
 
-        for (quint32 i = 0; i < slack; ++i) {
-            const quint32 last = span.firstPrim + span.primCount - 1;
-            const quint32 p = span.firstPrim + span.primCount + i;
-            PrimRecord placeholder = m_prims[last];
-            placeholder.rect[0] = placeholder.rect[1] = 0.0f;
-            placeholder.rect[2] = placeholder.rect[3] = 0.0f;
-            placeholder.color = 0;
-            placeholder.extra[3] = 0.0f;
-            m_prims[p] = placeholder;
-            m_primTex[p] = m_primTex[last];
-            m_primSet[p] = AnySet;
-            m_primIsOpaque[p] = 0;
-            m_primIsCore[p] = 0;
-            m_arenaRefs[p] = ArenaRef();
-            m_primSlow[p] = SlowNone;
-            if (m_structuralWalk && m_primTex[p].texture)
-                assignIncrementalTextureSlot(p);
+        for (QSGNode *child = node->firstChild(); child; child = child->nextSibling()) {
+            if (m_structuralAbort)
+                return;
+            self(child, ctx);
         }
-        if (m_structuralWalk) {
-            m_dirtyStates.add(stateIndex);
-            m_dirtyPrims.add(span.firstPrim, span.firstPrim + span.capacity - 1);
-        }
-        for (quint32 i = 0; i < span.capacity; ++i)
-            m_paintOrder.push_back(span.firstPrim + i);
-        m_nodeToPrim.insert(gn, span);
-        break;
-    }
-    case QSGNode::RenderNodeType:
-        if (m_structuralWalk) {
-            m_structuralAbort = true;
-            return;
-        }
-        if (ctx.clipIndex == ClipUnsupported
-                || !addSlowElement(nullptr, static_cast<QSGRenderNode *>(node), ctx)) {
-            ++m_skippedNodes;
-        }
-        break;
-    default:
-        break;
-    }
-
-    for (QSGNode *child = node->firstChild(); child; child = child->nextSibling()) {
-        if (m_structuralAbort)
-            return;
-        buildSceneFromNode(child, ctx, rub);
-    }
+    };
+    visit(root, initial);
 }
 
 void Renderer::assignZAndTextureSets()
@@ -3940,40 +3922,24 @@ void Renderer::structuralUpdateScene(QRhiResourceUpdateBatch *rub)
 bool Renderer::computeInheritedState(QSGNode *node, quint32 *rootSlot, QMatrix4x4 *local,
                                      float *opacity) const
 {
-    QVarLengthArray<QSGNode *, 32> chain;
-    QSGNode *n = node;
-    while (n && n != rootNode()) {
-        chain.append(n);
-        n = n->parent();
-    }
-    if (!n)
-        return false;
-
+    QVarLengthArray<const QSGTransformNode *, 16> transforms;
     *rootSlot = 0;
-    *local = QMatrix4x4();
     *opacity = 1.0f;
-
-    qsizetype restartAfter = -1;
-    for (qsizetype i = 0; i < chain.size(); ++i) {
-        if (chain[i]->type() == QSGNode::OpacityNodeType)
-            *opacity *= static_cast<QSGOpacityNode *>(chain[i])->opacity();
-        if (restartAfter < 0 && chain[i]->type() == QSGNode::TransformNodeType) {
-            const auto it = m_nodeToRootSlot.constFind(chain[i]);
-            if (it != m_nodeToRootSlot.constEnd()) {
-                restartAfter = i;
-                *rootSlot = it.value();
-            }
+    for (; node && node != rootNode(); node = node->parent()) {
+        if (node->type() == QSGNode::OpacityNodeType) {
+            *opacity *= static_cast<QSGOpacityNode *>(node)->opacity();
+        } else if (!*rootSlot && node->type() == QSGNode::TransformNodeType) {
+            auto *transform = static_cast<QSGTransformNode *>(node);
+            *rootSlot = m_nodeToRootSlot.value(transform, 0);
+            if (!*rootSlot && !transform->matrix().isIdentity())
+                transforms.append(transform);
         }
     }
-
-    for (qsizetype i = (restartAfter >= 0 ? restartAfter : chain.size()) - 1; i >= 0; --i) {
-        QSGNode *ancestor = chain[i];
-        if (ancestor->type() == QSGNode::TransformNodeType) {
-            QSGTransformNode *t = static_cast<QSGTransformNode *>(ancestor);
-            if (!t->matrix().isIdentity())
-                *local = *local * t->matrix();
-        }
-    }
+    if (!node)
+        return false;
+    *local = QMatrix4x4();
+    for (const auto *transform : std::views::reverse(transforms))
+        *local *= transform->matrix();
     return true;
 }
 
@@ -3986,8 +3952,10 @@ void Renderer::patchRootMatrix(quint32 slot, const QMatrix4x4 &newLocal)
 void Renderer::patchClip(quint32 clipIndex, const QMatrix4x4 &local)
 {
     ClipRecord &c = m_clips[clipIndex];
-    if (c.local == local)
+    const QRectF rect = c.node->clipRect();
+    if (c.local == local && memcmp(&c.bbox, &rect, sizeof(rect)) == 0)
         return;
+    c.bbox = rect;
     c.local = local;
     if (m_clipPatched.size() != m_clips.size())
         m_clipPatched.assign(m_clips.size(), 0);
@@ -4412,10 +4380,9 @@ void Renderer::applyIncrementalUpdates(QRhiResourceUpdateBatch *rub)
         if (node->type() == QSGNode::ClipNodeType) {
             const auto *clip = static_cast<const QSGClipNode *>(node);
             const quint32 i = m_clipNodeToIndex.value(clip, ClipNone);
-            const QRectF rect = clip->clipRect();
             if (i < m_resolvedClips.size() && m_clips[i].rectangular && clip->isRectangular()
-                    && m_resolvedClips[i].kind == 0
-                    && memcmp(&m_clips[i].bbox, &rect, sizeof(rect)) == 0) {
+                    && m_resolvedClips[i].kind == 0) {
+                patchClip(i, m_clips[i].local);
                 continue;
             }
             discardStatePatches();
@@ -4888,10 +4855,13 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         upload(m_rootBuf, m_rootMatrixData, m_dirtyRoots, 16);
     if (m_fullUploadPending || m_clipsNeedResolveUpload || m_dirtyClips.isValid() || viewDataChanged)
         m_stencilChains.clear();
-    if (m_clipsNeedResolveUpload && clipBytes)
+    if (records && (records->clipStorageStale || records->scissorOnly())) {
+        records->clipStorageStale |= m_fullUploadPending || m_clipsNeedResolveUpload || m_dirtyClips.isValid();
+    } else if (m_clipsNeedResolveUpload && clipBytes) {
         rub->uploadStaticBuffer(m_clipBuf, 0, clipBytes, m_resolvedClips.data());
-    else
+    } else {
         upload(m_clipBuf, m_resolvedClips, m_dirtyClips);
+    }
     if (m_fullUploadPending || clipBytes)
         m_clipsNeedResolveUpload = false;
     upload(m_arenaVbuf, m_arenaVertexData, m_dirtyArenaVerts);
@@ -5479,6 +5449,12 @@ bool Renderer::prepareFrame(QRhiResourceUpdateBatch *rub)
     m_sceneReady = !m_prims.empty() && ensureResources(rub) && ensurePipelines();
     if (m_sceneReady && usesGlesOrderBuffer(m_orderBuf)) {
         auto &records = glesRecords.at(this);
+        if (records.clipStorageStale && !records.scissorOnly()) {
+            if (!m_resolvedClips.empty())
+                rub->uploadStaticBuffer(m_clipBuf, 0, quint32(m_resolvedClips.size() * sizeof(ResolvedClip)),
+                                        m_resolvedClips.data());
+            records.clipStorageStale = false;
+        }
         if (records.storageStale && !records.sceneIsBasic && !records.sceneIsCompact) {
             if (std::exchange(records.clipIndicesMasked, false))
                 uploadRecordChanges(rub, records.states.get(), nullptr, std::as_bytes(std::span(m_states)),
@@ -5979,6 +5955,7 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
     };
 #endif
     quint32 activeStencil = ClipNone;
+    int lastStencilRef = 0;
     const QRhiBuffer *boundArenaInstanceBuf = nullptr;
     int boundArenaIndexFormat = -1;
     for (size_t i = 0; i < m_runs.size(); ++i) {
@@ -5998,7 +5975,13 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
                         auto it = m_stencilChains.find(clip);
                         if (it == m_stencilChains.end())
                             continue;
+                        if (it->draws.front().stencilRef <= lastStencilRef) {
+                            auto reset = m_stencilChains.find(ClipNone);
+                            if (reset != m_stencilChains.end())
+                                stampStencilChain(*reset, viewport);
+                        }
                         stampStencilChain(*it, viewport);
+                        lastStencilRef = it->testRef;
                         activeStencil = clip;
                     }
                 }
