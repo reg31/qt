@@ -581,6 +581,7 @@ struct GlesVertexRecords : RendererData {
     bool opaqueIsBasic = false;
     bool usesOnlyFirstSampler = false;
     bool usesScissor = false;
+    bool splitRuns = false;
     bool clipIndicesMasked = false;
     QBitArray shaderClipRuns;
     QBitArray shaderClipStates;
@@ -604,26 +605,21 @@ struct GlesVertexRecords : RendererData {
                 break;
             const quint32 kindTex = prims[index].kindTex;
             const auto kind = MaterialKind(kindTex & 0xffu);
-            const bool simple = kind == MaterialKind::FlatColor || kind == MaterialKind::Texture;
-            basic &= simple;
-            opaqueIsBasic &= simple || !opaque[index];
-            switch (kind) {
-            case MaterialKind::FlatColor:
-            case MaterialKind::RoundedRect:
-            case MaterialKind::Slow:
-                break;
-            case MaterialKind::Texture:
-                single &= (kindTex & 0xf00u) == 0;
-                [[fallthrough]];
-            case MaterialKind::AtlasTexture:
-            case MaterialKind::SdfText:
-            case MaterialKind::SdfTextOutline:
-            case MaterialKind::SdfTextShifted:
-                compact &= ((kindTex >> 8) & 0xfu) < shaderTextureCount;
-                break;
-            default:
-                compact = false;
+            using enum MaterialKind;
+            if (kind == FlatColor || kind == Slow)
+                continue;
+            const unsigned slot = (kindTex >> 8) & 0xfu;
+            if (kind == Texture) {
+                single &= slot == 0;
+            } else {
+                basic = false;
+                opaqueIsBasic &= !opaque[index];
+                if (kind == RoundedRect)
+                    continue;
+                compact &= kind == AtlasTexture || kind == SdfText
+                        || kind == SdfTextOutline || kind == SdfTextShifted;
             }
+            compact &= slot < shaderTextureCount;
         }
         sceneIsBasic = basic;
         usesOnlyFirstSampler = basic && single;
@@ -1281,14 +1277,14 @@ bool patchPlainRect(const QSGGeometryNode &node, PrimRecord &prim, DirtyRange &d
 bool ensureRecordTexture(QRhi *rhi, std::unique_ptr<QRhiTexture> &texture,
                          size_t count, int recordBytes, bool &changed)
 {
+    const int oldHeight = texture ? texture->pixelSize().height() : 0;
+    if (oldHeight > 0 && count <= size_t(oldHeight) * RecordsPerRow)
+        return true;
     const int maxSize = rhi->resourceLimit(QRhi::TextureSizeMax);
     const int width = RecordsPerRow * (recordBytes / 16);
     if (width > maxSize || count > size_t(maxSize) * RecordsPerRow)
         return false;
     const int height = qMax(1, int((count + RecordsPerRow - 1) / RecordsPerRow));
-    if (texture && texture->pixelSize().height() >= height)
-        return true;
-    const int oldHeight = texture ? texture->pixelSize().height() : 0;
     auto replacement = std::unique_ptr<QRhiTexture>(rhi->newTexture(QRhiTexture::RGBA32UI,
             {width, qMin(maxSize, qMax(height, 2 * oldHeight))}, 1));
     if (!replacement->create())
@@ -3808,7 +3804,9 @@ void Renderer::buildDrawList()
 
 void Renderer::classifyRunClips()
 {
-    const bool gles = usesGlesRecords(m_rhi);
+    auto *gles = usesGlesRecords(m_rhi) ? &glesRecords[this] : nullptr;
+    if (gles && std::exchange(gles->splitRuns, false) && !m_fullUploadPending && !m_drawListUploadPending)
+        buildDrawList();
     const bool deferBuiltin = !gles && canDeferQuadPipelines(m_rhi);
     unsigned quadRequired = 0;
     unsigned subpixelRequired = 0;
@@ -3869,7 +3867,7 @@ void Renderer::classifyRunClips()
         }
     }
     if (gles) {
-        auto &records = glesRecords[this];
+        auto &records = *gles;
         records.requiredPipelines = quadRequired;
         records.classifyMaterials(m_order, m_prims, m_primIsOpaque);
         const bool compactClip = records.sceneIsCompact && (quadRequired & 3u);
@@ -3878,27 +3876,38 @@ void Renderer::classifyRunClips()
         records.shaderClipRuns.clear();
         QBitArray shaderClipStates;
         if (records.usesScissor) {
-            const auto canScissor = [this](const Run &run) {
-                const auto clipOf = [this](quint32 prim) {
-                    return m_states[m_prims[prim].stateIndex].clipIndex;
-                };
-                const auto prims = std::span(m_order).subspan(run.base, run.count);
-                const quint32 clip = clipOf(prims.front());
-                int depth = 0;
-                for (quint32 i = clip; i != ClipNone; i = m_resolvedClips[i].parentIndex) {
-                    if (++depth > 32 || m_resolvedClips[i].kind != 0 || !m_clips[i].rectangular
-                            || m_resolvedClipDeviceRects[i].isEmpty())
-                        return false;
+            struct Split { size_t run; quint32 base; };
+            std::array<Split, 4> splits;
+            size_t splitCount = 0;
+            const auto canScissor = [&](size_t index) {
+                const Run &run = m_runs[index];
+                quint32 previous = ClipUnsupported;
+                for (quint32 j = run.base; j < run.base + run.count; ++j) {
+                    const quint32 clip = m_states[m_prims[m_order[j]].stateIndex].clipIndex;
+                    if (clip == previous)
+                        continue;
+                    if (j != run.base) {
+                        if (compactClip || splitCount == splits.size()
+                                || viewportRect().size() != deviceRect().size())
+                            return false;
+                        splits[splitCount++] = {index, j};
+                    }
+                    previous = clip;
+                    int depth = 0;
+                    for (quint32 i = clip; i != ClipNone; i = m_resolvedClips[i].parentIndex) {
+                        if (++depth > 32 || m_resolvedClips[i].kind != 0 || !m_clips[i].rectangular
+                                || m_resolvedClipDeviceRects[i].isEmpty())
+                            return false;
+                    }
                 }
-                return std::ranges::all_of(prims.subspan(1),
-                                           [&](quint32 prim) { return clipOf(prim) == clip; });
+                return true;
             };
             bool anyScissor = false;
             for (size_t i = 0; i < m_runs.size(); ++i) {
                 const Run &run = m_runs[i];
                 if (!run.hasClips || run.slow)
                     continue;
-                if (canScissor(run)) {
+                if (canScissor(i)) {
                     anyScissor = true;
                     continue;
                 }
@@ -3912,6 +3921,16 @@ void Renderer::classifyRunClips()
             }
             if (compactClip && !anyScissor)
                 records.usesScissor = false;
+            if (records.usesScissor && splitCount) {
+                records.splitRuns = true;
+                for (auto [index, base] : std::views::reverse(std::span(splits).first(splitCount))) {
+                    Run tail = m_runs[index];
+                    tail.count -= base - tail.base;
+                    tail.base = base;
+                    m_runs[index].count -= tail.count;
+                    m_runs.insert(m_runs.begin() + index + 1, tail);
+                }
+            }
             if (anyScissor && !records.shaderClipRuns.isEmpty()) {
                 shaderClipStates.resize(qsizetype(m_states.size()));
                 for (size_t i = 0; i < m_runs.size(); ++i) {
@@ -4841,7 +4860,6 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         }
     };
     upload(m_gradientBuf, m_gradientStopData, m_dirtyGradientWords);
-    m_dirtyGradientWords.reset();
 
     const bool uploadDrawList = m_fullUploadPending || m_drawListUploadPending;
     m_arenaIcbsStale |= uploadDrawList;
@@ -4995,7 +5013,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         rub->uploadStaticBuffer(m_arenaIndirectBuf, 0, quint32(m_arenaIndirectData.size()), m_arenaIndirectData.data());
     if (m_cullActive && !runTable.isEmpty())
         rub->uploadStaticBuffer(m_cullRunBuf, 0, quint32(runTable.size() * sizeof(CullRun)), runTable.constData());
-    for (auto *dirty : { &m_dirtyPrims, &m_dirtyStates, &m_dirtyRoots, &m_dirtyClips,
+    for (auto *dirty : { &m_dirtyPrims, &m_dirtyStates, &m_dirtyRoots, &m_dirtyClips, &m_dirtyGradientWords,
                          &m_dirtyArenaVerts, &m_dirtyArenaIndices, &m_dirtySlowVerts, &m_dirtySlowIndices })
         dirty->reset();
 
@@ -5426,32 +5444,30 @@ bool Renderer::ensurePipelines()
                 if (compact && startupProgram.exists())
                     (*startupProgram)->seed(m_rhi, nullptr);
 #endif
-                const bool simple = split && i == 0;
-                slot.reset(createGlesQuad({m_rhi, m_shared, rt, m_srb}, records, i, simple));
-                if (slot) {
-                    qCDebug(lcGpuRenderer, "created GLES pipeline slot %u (compact=%d basic=%d scissor=%d)",
-                            i, compact, basic, scissor);
-                    continue;
-                }
-                if (!basic && !compact)
-                    return false;
-                records.basicProgramsFailed |= simple || basic;
-                if (simple) {
-                    records.opaqueIsBasic = false;
-                } else {
-                    records.compactProgramsFailed |= compact;
-                    records.sceneIsBasic = records.sceneIsCompact = false;
-                    records.usesOnlyFirstSampler = records.usesScissor = false;
-                }
+                slot.reset(createGlesQuad({m_rhi, m_shared, rt, m_srb}, records, i, split && i == 0));
+                if (!slot)
+                    break;
+                qCDebug(lcGpuRenderer, "created GLES pipeline slot %u (compact=%d basic=%d scissor=%d)",
+                        i, compact, basic, scissor);
+            }
+            if (!pending) {
+                m_opaquePipeline = opaque.get();
+                m_alphaPipeline = active[1].get();
+                m_opaqueNoClipPipeline = compact ? m_opaquePipeline : active[2].get();
+                m_alphaNoClipPipeline = active[compact ? 1 : 3].get();
                 break;
             }
-            if (pending)
-                continue;
-            m_opaquePipeline = opaque.get();
-            m_alphaPipeline = active[1].get();
-            m_opaqueNoClipPipeline = compact ? m_opaquePipeline : active[2].get();
-            m_alphaNoClipPipeline = active[compact ? 1 : 3].get();
-            break;
+            if (!basic && !compact)
+                return false;
+            const bool simple = split && (pending & 1u);
+            records.basicProgramsFailed |= simple || basic;
+            if (simple) {
+                records.opaqueIsBasic = false;
+            } else {
+                records.compactProgramsFailed |= compact;
+                records.sceneIsBasic = records.sceneIsCompact = false;
+                records.usesOnlyFirstSampler = records.usesScissor = false;
+            }
         }
         m_subpixelPipelinesResolved = true;
     } else if (!ensureBuiltinMaterialPipelines(rt, sampleCount)) {
