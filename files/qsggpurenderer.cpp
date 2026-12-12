@@ -2895,8 +2895,10 @@ void Renderer::stampStencilChain(StencilChain &chain, const QRhiViewport &viewpo
 
 void Renderer::drawSlowElement(const SlowElement &e, const QRhiViewport &viewport)
 {
-    if (!e.pipeline || !e.srb)
+    if (!e.pipeline || !e.srb) {
+        m_sceneReady = false;
         return;
+    }
     QRhiCommandBuffer *cb = renderTarget().cb;
     cb->setGraphicsPipeline(e.pipeline);
     if (e.pipeline->flags().testFlag(QRhiGraphicsPipeline::UsesBlendConstants))
@@ -3016,7 +3018,8 @@ bool Renderer::resolveClip(size_t i, const QRect &deviceRect, const QMatrix4x4 &
     const auto [x1, x2] = interval(0, deviceRect.width());
     const auto [y1, y2] = interval(1, deviceRect.height());
     const QRect devRect(x1, y1, x2 - x1, y2 - y1);
-    if (usesGlesRecords(m_rhi) && m_resolvedClipDeviceRects[i].isEmpty() != devRect.isEmpty())
+    if (!m_runClipsStale && m_resolvedClipDeviceRects[i].isEmpty() != devRect.isEmpty()
+            && usesGlesRecords(m_rhi))
         m_runClipsStale = true;
     m_resolvedClipDeviceRects[i] = devRect;
 
@@ -3461,17 +3464,14 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
                             || (xformChanged && stateChangeAffectsScale(
                                     m_prims[span.firstPrim].kindTex & 0xffu, state.xform,
                                     ctx.local));
-                    if (xformChanged || state.opacity != ctx.opacity
-                            || state.clipIndex != ctx.clipIndex) {
-                        memcpy(state.xform, ctx.local.constData(), 16 * sizeof(float));
-                        state.opacity = ctx.opacity;
-                        state.clipIndex = ctx.clipIndex;
-                        state.rootIndex = ctx.rootSlot;
-                        m_dirtyStates.add(span.stateIndex);
-                        for (quint32 p = span.firstPrim; p < span.firstPrim + span.primCount; ++p) {
-                            const bool baseOpaque = m_prims[p].kindTex & (1u << 12);
-                            m_primIsOpaque[p] = baseOpaque && ctx.opacity > 0.999f ? 1 : 0;
+                    if (xformChanged || state.opacity != ctx.opacity || state.clipIndex != ctx.clipIndex) {
+                        const bool opaque = ctx.opacity > 0.999f;
+                        if (opaque != (state.opacity > 0.999f)) {
+                            for (quint32 p = span.firstPrim; p < span.firstPrim + span.primCount; ++p)
+                                m_primIsOpaque[p] = opaque && (m_prims[p].kindTex & (1u << 12));
                         }
+                        state = makeStateRecord(ctx.local, ctx.opacity, ctx.clipIndex, ctx.rootSlot);
+                        m_dirtyStates.add(span.stateIndex);
                     }
                     if (scaleChanged)
                         refreshScaleDependentPrims(gn, span, ctx.local);
@@ -3506,18 +3506,13 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
             m_states[stateIndex] =
                     makeStateRecord(ctx.local, ctx.opacity, ctx.clipIndex, ctx.rootSlot);
 
-            quint32 slack = 0;
-            if (m_slackNodes.contains(gn)) {
-                bool slackable = true;
-                for (const BuiltPrim &bp : built)
-                    slackable &= bp.arenaTopology == ArenaTopology::None && !bp.baseOpaque;
-                if (slackable)
-                    slack = qBound<quint32>(8, quint32(built.size()) / 2 + 8, 64);
-            }
+            const bool slackable = m_slackNodes.contains(gn) && std::ranges::all_of(built, [](const BuiltPrim &bp) {
+                return bp.arenaTopology == ArenaTopology::None && !bp.baseOpaque;
+            });
 
             PrimSpan span;
             span.primCount = quint32(built.size());
-            span.capacity = span.primCount + slack;
+            span.capacity = span.primCount + (slackable ? qMin(64u, span.primCount / 2 + 8) : 0);
             span.stateIndex = stateIndex;
             span.firstPrim = allocatePrimSlots(span.capacity);
             span.lastVisit = m_walkGeneration;
@@ -3542,8 +3537,8 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
             }
 
             const quint32 last = span.firstPrim + span.primCount - 1;
-            for (quint32 i = 0; i < slack; ++i) {
-                const quint32 p = span.firstPrim + span.primCount + i;
+            for (quint32 i = span.primCount; i < span.capacity; ++i) {
+                const quint32 p = span.firstPrim + i;
                 PrimRecord placeholder = m_prims[last];
                 std::ranges::fill(placeholder.rect, 0.0f);
                 placeholder.color = 0;
@@ -4244,10 +4239,12 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
         QSGGeometryNode *gn = static_cast<QSGGeometryNode *>(node);
         if (const auto it = m_nodeToPrim.constFind(gn); it != m_nodeToPrim.cend()) {
             const PrimSpan span = it.value();
-            for (quint32 p = span.firstPrim; p < span.firstPrim + span.primCount; ++p) {
-                const bool baseOpaque = m_prims[p].kindTex & (1u << 12);
-                const bool opaque = baseOpaque && opacity > 0.999f;
-                if (opaque != bool(m_primIsOpaque[p])) {
+            NodeStateRecord &state = m_states[span.stateIndex];
+            const bool opaque = opacity > 0.999f;
+            if (opaque != (state.opacity > 0.999f)) {
+                for (quint32 p = span.firstPrim; p < span.firstPrim + span.primCount; ++p) {
+                    if (!(m_prims[p].kindTex & (1u << 12)))
+                        continue;
                     const auto kind = MaterialKind(m_prims[p].kindTex & 0xffu);
                     if (opacity < 0.001f || m_primSlow[p] != SlowNone
                             || m_arenaRefs[p].topology != ArenaTopology::None
@@ -4261,7 +4258,6 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
             }
             if (m_primSlow[span.firstPrim] != SlowNone)
                 m_slowElems[m_primSlow[span.firstPrim]].needsPrepare = true;
-            NodeStateRecord &state = m_states[span.stateIndex];
             if (state.clipIndex != ClipNone
                     && mapsAabbToAabb(state.xform) != mapsAabbToAabb(local)) {
                 m_runClipsStale = true;
@@ -4649,7 +4645,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
             && m_rhi->backend() == QRhi::Vulkan && startupProgram.exists())
         (*startupProgram)->seed(m_rhi, rub);
 #endif
-    const bool gles = usesGlesRecords(m_rhi);
+    const bool gles = m_orderBuf ? usesGlesOrderBuffer(m_orderBuf) : usesGlesRecords(m_rhi);
     struct {
         float projection[16];
         float pixelSize[2];
@@ -4718,13 +4714,17 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         else
             rub->updateDynamicBuffer(buf, 0, sizeof(data), &data);
     };
-    const auto ensureData = [&](QRhiBuffer *&buf, DirtyRange &dirty, quint64 count, quint32 stride,
-                                QRhiBuffer::UsageFlag usage = QRhiBuffer::StorageBuffer) {
-        if (!count && usage != QRhiBuffer::StorageBuffer)
-            return true;
+    const auto ensureData = [&]<typename T>(T &resource, DirtyRange &dirty, quint64 count, quint32 stride,
+                                             QRhiBuffer::UsageFlag usage = QRhiBuffer::StorageBuffer) {
         bool changed = false;
-        if (!ensureBufferCapacity(m_rhi, buf, QRhiBuffer::Static, usage, count * stride, changed))
+        if constexpr (std::same_as<T, QRhiBuffer *>) {
+            if (!count && usage != QRhiBuffer::StorageBuffer)
+                return true;
+            if (!ensureBufferCapacity(m_rhi, resource, QRhiBuffer::Static, usage, count * stride, changed))
+                return false;
+        } else if (!ensureRecordTexture(m_rhi, resource, count, stride, changed)) {
             return false;
+        }
         srbInvalid |= changed && usage == QRhiBuffer::StorageBuffer;
         if (changed && count)
             dirty.add(0, quint32(count - 1));
@@ -4741,18 +4741,9 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     GlesVertexRecords *records = nullptr;
     if (gles) {
         records = &glesRecords[this];
-        const auto ensureRecords = [&](auto &texture, size_t count, int stride, DirtyRange &dirty) {
-            bool changed = false;
-            if (!ensureRecordTexture(m_rhi, texture, count, stride, changed))
-                return false;
-            srbInvalid |= changed;
-            if (changed && count)
-                dirty.add(0, quint32(count - 1));
-            return true;
-        };
-        if (!ensureRecords(records->prims, m_prims.size(), sizeof(PrimRecord), m_dirtyPrims)
-                || !ensureRecords(records->states, m_states.size(), sizeof(NodeStateRecord), m_dirtyStates)
-                || !ensureRecords(records->roots, m_roots.size(), 16 * sizeof(float), m_dirtyRoots)) {
+        if (!ensureData(records->prims, m_dirtyPrims, m_prims.size(), sizeof(PrimRecord))
+                || !ensureData(records->states, m_dirtyStates, m_states.size(), sizeof(NodeStateRecord))
+                || !ensureData(records->roots, m_dirtyRoots, m_roots.size(), 16 * sizeof(float))) {
             return false;
         }
         if (!records->sampler) {
@@ -5066,6 +5057,27 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         }
     }
 
+    if (m_cullActive && !m_shared->cullFlagsPipeline && m_cullFlagsSrb) {
+        auto &s = *m_shared;
+        const auto create = [this](QRhiComputePipeline *&pipeline, QRhiShaderResourceBindings *srb,
+                                   QShader &shader, QLatin1StringView path) {
+            if (!shader.isValid())
+                shader = QSGMaterialShaderPrivate::loadShader(path);
+            pipeline = createCullPipeline(m_rhi, srb, shader);
+            return pipeline != nullptr;
+        };
+        if (!create(s.cullFlagsPipeline, m_cullFlagsSrb, s.cullFlagsCs,
+                    ":/qt-project.org/scenegraph/shaders_ng/gpu/cullflags.comp.qsb"_L1)
+                || !create(s.cullScanPipeline, m_cullScanSrb, s.cullScanCs,
+                           ":/qt-project.org/scenegraph/shaders_ng/gpu/cullscan.comp.qsb"_L1)
+                || !create(s.cullScatterPipeline, m_cullScatterSrb, s.cullScatterCs,
+                           ":/qt-project.org/scenegraph/shaders_ng/gpu/cullscatter.comp.qsb"_L1)) {
+            qCWarning(lcGpuRenderer, "Failed to create culling compute pipelines");
+            deleteAndNull(s.cullFlagsPipeline, s.cullScanPipeline, s.cullScatterPipeline);
+            m_cullEnabled = m_cullActive = m_hasCullableRuns = false;
+            m_textureSetSrbsDirty = true;
+        }
+    }
     m_textureSetSrbsDirty |= srbInvalid;
     if (m_textureSetSrbsDirty || m_shared->bindlessLayout) {
         for (TextureSet &set : m_textureSets) {
@@ -5281,45 +5293,6 @@ bool Renderer::updateTextureSet(TextureSet &set, bool buffersChanged)
 
 bool Renderer::ensurePipelines()
 {
-    if (m_cullActive && !m_shared->cullFlagsPipeline && m_cullFlagsSrb) {
-        struct Stage {
-            QShader &shader;
-            QRhiComputePipeline *&pipeline;
-            QRhiShaderResourceBindings *bindings;
-            QLatin1StringView path;
-        };
-        auto &s = *m_shared;
-        const Stage stages[] = {
-            { s.cullFlagsCs, s.cullFlagsPipeline, m_cullFlagsSrb,
-              ":/qt-project.org/scenegraph/shaders_ng/gpu/cullflags.comp.qsb"_L1 },
-            { s.cullScanCs, s.cullScanPipeline, m_cullScanSrb,
-              ":/qt-project.org/scenegraph/shaders_ng/gpu/cullscan.comp.qsb"_L1 },
-            { s.cullScatterCs, s.cullScatterPipeline, m_cullScatterSrb,
-              ":/qt-project.org/scenegraph/shaders_ng/gpu/cullscatter.comp.qsb"_L1 }
-        };
-        const auto load = [](const Stage &stage) {
-            if (!stage.shader.isValid())
-                stage.shader = QSGMaterialShaderPrivate::loadShader(stage.path);
-            return stage.shader.isValid();
-        };
-        const auto create = [this](const Stage &stage) {
-            stage.pipeline = createCullPipeline(m_rhi, stage.bindings, stage.shader);
-            return stage.pipeline != nullptr;
-        };
-        if (!std::ranges::all_of(stages, load) || !std::ranges::all_of(stages, create)) {
-            qCWarning(lcGpuRenderer, "Failed to create culling compute pipelines");
-            deleteAndNull(m_shared->cullFlagsPipeline, m_shared->cullScanPipeline,
-                          m_shared->cullScatterPipeline);
-            m_cullEnabled = m_cullActive = false;
-            m_textureSetSrbsDirty = true;
-            for (TextureSet &set : m_textureSets) {
-                if (!updateTextureSet(set, true))
-                    return false;
-            }
-            m_textureSetSrbsDirty = false;
-        }
-    }
-
     const QSGRenderTarget &rt(renderTarget());
     const int sampleCount = rt.rt->sampleCount();
     auto *gles = usesGlesOrderBuffer(m_orderBuf) ? &glesRecords.at(this) : nullptr;
@@ -5910,6 +5883,7 @@ void Renderer::render()
     if (logFrames)
         timer.start();
     const bool wasFullRebuild = m_needsFullRebuild;
+    const bool wasReady = m_sceneReady;
 
     QRhiResourceUpdateBatch *rub = m_rhi->nextResourceUpdateBatch();
     prepareFrame(rub);
@@ -5930,8 +5904,11 @@ void Renderer::render()
         const QRhiViewport viewport(vr.x(), deviceRect().bottom() - vr.bottom(),
                                     vr.width(), vr.height());
         recordDraws(rt.cb, viewport, bound);
-    } else if (!m_order.empty() && rt.multiViewCount < 2
-               && rt.rt->resourceType() == QRhiResource::SwapChainRenderTarget && !m_rhi->isDeviceLost()) {
+        if (!wasReady && m_sceneReady) [[unlikely]]
+            frameRetryRequested(this, usesGlesOrderBuffer(m_orderBuf)) = false;
+    }
+    if (!m_sceneReady && !m_order.empty() && rt.multiViewCount < 2
+            && rt.rt->resourceType() == QRhiResource::SwapChainRenderTarget && !m_rhi->isDeviceLost()) {
         auto *sc = static_cast<QRhiSwapChainRenderTarget *>(rt.rt)->swapChain();
         if (sc && sc->window() && !std::exchange(frameRetryRequested(this, usesGlesRecords(m_rhi)), true)) {
             qCWarning(lcGpuRenderer, "Scene preparation failed; requesting one redraw");
@@ -6021,8 +5998,10 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
                 const quint32 clip = e.stencil ? m_states[e.stateIndex].clipIndex : activeStencil;
                 if (clip != activeStencil) {
                     auto it = m_stencilChains.find(clip);
-                    if (it == m_stencilChains.end())
+                    if (it == m_stencilChains.end()) {
+                        m_sceneReady = false;
                         continue;
+                    }
                     if (it->draws.front().stencilRef <= lastStencilRef) {
                         if (auto reset = m_stencilChains.find(ClipNone); reset != m_stencilChains.end())
                             stampStencilChain(*reset, viewport);
