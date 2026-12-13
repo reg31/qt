@@ -2450,8 +2450,6 @@ bool Renderer::addSlowElement(QSGGeometryNode *gn, QSGRenderNode *rn, const Buil
 
     if (gn) {
         const QSGGeometry *g = gn->geometry();
-        if (g->vertexCount() == 0)
-            return true;
         if (!slowTopology(g->drawingMode(), m_rhi))
             return false;
         for (const auto &attr : std::span(g->attributes(), size_t(g->attributeCount()))) {
@@ -2662,6 +2660,8 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
 {
     if (e.renderNode)
         return prepareRenderNode(e);
+    if (!e.vertexCount)
+        return;
 
     const NodeStateRecord &nsr = m_states[e.stateIndex];
     if (nsr.clipIndex != ClipNone && !e.stencil && isInternalRect(*e.node)) {
@@ -3571,28 +3571,40 @@ void Renderer::assignIncrementalTextureSlot(quint32 p)
     const TexRef &tex = m_primTex[p];
     const bool checkSamplerConflicts = m_rhi->backend() == QRhi::OpenGLES2;
     struct Slot { size_t set = 0; qsizetype index = -1; };
-    Slot vacant, stale;
+    Slot vacant, match;
+    bool shared = false;
     for (size_t s = 0; s < m_textureSets.size(); ++s) {
         const TextureSet &set = m_textureSets[s];
         qsizetype hole = -1;
         for (qsizetype e = 0; e < set.entries.size(); ++e) {
             const TexRef &entry = set.entries[e];
-            if (matchesTextureSlot(entry, tex))
-                return bindTextureSlot(m_textureSets, s, e, tex, m_primSet[p], m_prims[p]);
-            if (!entry.texture && hole < 0)
-                hole = e;
-            else if (stale.index < 0 && tex.source && entry.texture
-                     && entry.source == tex.source && entry.sampler == tex.sampler)
-                stale = { s, e };
+            if (!entry.texture) {
+                if (hole < 0)
+                    hole = e;
+            } else if (matchesTextureSlot(entry, tex)) {
+                if (entry.source == tex.source)
+                    return bindTextureSlot(m_textureSets, s, e, tex, m_primSet[p], m_prims[p]);
+                if (match.index < 0)
+                    match = { s, e };
+            } else if (tex.source && entry.textureId != tex.textureId) {
+                if (entry.source == tex.source)
+                    return;
+                shared |= !entry.source && !tex.glyphCache;
+            }
         }
-        if (stale.index < 0 && vacant.index < 0 && hole >= 0
+        if (match.index < 0 && vacant.index < 0 && hole >= 0
                 && (!checkSamplerConflicts || !set.hasSamplerConflict(tex.texture, tex.sampler)))
             vacant = { s, hole };
     }
-    if (stale.index >= 0) {
-        retargetTextureEntries(tex.source, tex.texture);
-        return bindTextureSlot(m_textureSets, stale.set, stale.index, tex, m_primSet[p], m_prims[p]);
-    }
+    if (shared && std::ranges::any_of(m_paintOrder, [&](quint32 i) {
+            if (m_primSet[i] == AnySet || m_primTex[i].source != tex.source)
+                return false;
+            const auto &set = m_textureSets[m_primSet[i]];
+            return set.entries[textureSlotIndex(m_prims[i], false)].textureId != tex.textureId;
+        }))
+        return;
+    if (match.index >= 0)
+        return bindTextureSlot(m_textureSets, match.set, match.index, tex, m_primSet[p], m_prims[p]);
     if (vacant.index >= 0) {
         m_textureSets[vacant.set].entries[vacant.index] = tex;
     } else {
@@ -3698,6 +3710,8 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
             break;
         case QSGNode::GeometryNodeType: {
             QSGGeometryNode *gn = static_cast<QSGGeometryNode *>(node);
+            if (!gn->geometry() || !gn->geometry()->vertexCount())
+                break;
             const auto pushSpanOrder = [this](const PrimSpan &span) {
                 for (quint32 i = 0; i < span.capacity; ++i)
                     m_paintOrder.push_back(span.firstPrim + i);
@@ -3876,7 +3890,8 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
         if (std::cmp_less_equal(pendingTextures.size(), shaderTextureCount)) {
             for (quint32 p : pendingTextures)
                 assignIncrementalTextureSlot(p);
-            return;
+            if (std::ranges::none_of(pendingTextures, [this](quint32 p) { return m_primSet[p] == AnySet; }))
+                return;
         }
         QHash<const void *, const TexRef *> fresh;
         fresh.reserve(pendingTextures.size());
@@ -4656,12 +4671,16 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
 {
     const auto it = m_nodeToPrim.constFind(gn);
     if (it == m_nodeToPrim.constEnd()) {
-        return nodeUpdater()->isNodeBlocked(gn, rootNode());
+        return (m_slowElems.empty() && (!gn->geometry() || !gn->geometry()->vertexCount()))
+                || nodeUpdater()->isNodeBlocked(gn, rootNode());
     }
 
     const PrimSpan span = it.value();
     NodeStateRecord &state = m_states[span.stateIndex];
     const quint32 first = span.firstPrim;
+    const auto *g = gn->geometry();
+    if (!g || (!g->vertexCount() && m_primSlow[first] == SlowNone))
+        return false;
     const quint32 oldKindTex = m_prims[first].kindTex;
     if (span.primCount == 1 && (oldKindTex & 0xffu) == quint32(MaterialKind::FlatColor)
             && !m_primIsCore[first] && m_primSlow[first] == SlowNone
@@ -4678,7 +4697,10 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
         SlowElement &e = m_slowElems[m_primSlow[first]];
         if (!e.node || !e.vbCapacity)
             return false;
-        const QSGGeometry *g = e.node->geometry();
+        if (!g->vertexCount()) {
+            e.indexCount = e.vertexCount = 0;
+            return true;
+        }
         if (e.vertexCount == 4 && g->vertexCount() == 4
                 && typeid(*gn) == typeid(QSGDefaultInternalRectangleNode)
                 && (state.clipIndex == ClipNone || !m_clipChainHasNonRect[state.clipIndex])
@@ -4772,6 +4794,12 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
             const auto &set = m_textureSets[m_primSet[p]];
             const TexRef &bound = set.entries[textureSlotIndex(m_prims[p], bool(set.page))];
             if (bound.textureId != bp.tex.textureId) {
+                if (!set.page && !bp.tex.glyphCache && std::ranges::any_of(m_textureSets, [&](const TextureSet &ts) {
+                        return std::ranges::any_of(ts.entries, [&](const TexRef &entry) {
+                            return !entry.source && entry.textureId == bound.textureId;
+                        });
+                    }))
+                    return false;
                 if (!bp.tex.source || bound.source != bp.tex.source) {
                     m_needsFullRebuild = true;
                     return false;
@@ -6414,6 +6442,8 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
             bound.pipeline = nullptr;
             for (quint32 primIndex : std::span(m_order).subspan(run.base, run.count)) {
                 const SlowElement &e = m_slowElems[m_primSlow[primIndex]];
+                if (e.node && !e.vertexCount)
+                    continue;
                 const quint32 clip = e.stencil ? m_states[e.stateIndex].clipIndex : activeStencil;
                 if (clip != activeStencil) {
                     auto it = m_stencilChains.find(clip);
