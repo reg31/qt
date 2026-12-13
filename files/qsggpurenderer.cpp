@@ -560,6 +560,7 @@ struct RendererData {
     static constexpr quint32 UniformCacheLimit = 256 * 1024;
     QByteArray uniforms;
 
+    QPoint clipOrigin;
     struct MaterialView {
         QPoint viewportOrigin, deviceOrigin;
         qreal pixelRatio = 0;
@@ -1998,24 +1999,28 @@ static bool writeSlowIndices(const QSGGeometry &g, const QRhi *rhi, auto &draw,
     }
     auto *dst = data.data() + offset;
     if (fan) {
-        const auto index = [&](int i) -> quint32 {
-            if (!g.indexCount())
-                return quint32(i);
-            if (g.indexType() == QSGGeometry::UnsignedIntType)
-                return g.indexDataAsUInt()[i];
-            if (g.indexType() == QSGGeometry::UnsignedShortType)
-                return g.indexDataAsUShort()[i];
-            return static_cast<const quint8 *>(g.indexData())[i];
+        const auto expand = [&](auto indices) {
+            const quint32 center = indices[0];
+            quint32 previous = indices[1];
+            const auto write = [&dst](quint32 value) {
+                memcpy(dst, &value, sizeof(value));
+                dst += sizeof(value);
+            };
+            for (int i = 2; i < count; ++i) {
+                write(center);
+                write(previous);
+                previous = indices[i];
+                write(previous);
+            }
         };
-        const quint32 center = index(0);
-        quint32 previous = index(1);
-        for (int i = 2; i < count; ++i) {
-            const quint32 current = index(i);
-            const quint32 triangle[] = { center, previous, current };
-            previous = current;
-            memcpy(dst, triangle, sizeof(triangle));
-            dst += sizeof(triangle);
-        }
+        if (!g.indexCount())
+            expand(std::views::iota(0u));
+        else if (g.indexType() == QSGGeometry::UnsignedIntType)
+            expand(g.indexDataAsUInt());
+        else if (g.indexType() == QSGGeometry::UnsignedShortType)
+            expand(g.indexDataAsUShort());
+        else
+            expand(static_cast<const quint8 *>(g.indexData()));
     } else {
         copyIndices16(dst, static_cast<const quint8 *>(g.indexData()), draw.indexCount);
     }
@@ -2308,30 +2313,17 @@ static std::optional<QRect> intersectScissors(quint32 index, std::span<const Cli
     return area;
 }
 
-static QRhiScissor clipScissor(const QSGRenderer &renderer, quint32 index,
-                               std::span<const ClipRecord> clips, std::span<const ResolvedClip> resolved,
-                               std::span<const QRect> rects, bool mapToViewport)
+static QRect deviceViewport(const QSGRenderer &renderer)
 {
     const QRect vr = renderer.viewportRect();
-    const QRect viewport(vr.x(), renderer.deviceRect().bottom() - vr.bottom(), vr.width(), vr.height());
-    const QRect device(QPoint(), renderer.deviceRect().size());
-    const bool remap = mapToViewport && viewport != device && index < rects.size();
-    const QRect r = *intersectScissors(index, clips, resolved, rects, remap ? device : viewport);
-    if (remap && !r.isEmpty()) {
-        const double sx = double(viewport.width()) / device.width();
-        const double sy = double(viewport.height()) / device.height();
-        const int x = qRound(r.x() * sx);
-        const int y = qRound(r.y() * sy);
-        return QRhiScissor(viewport.x() + x, viewport.y() + y,
-                           qRound((r.x() + r.width()) * sx) - x,
-                           qRound((r.y() + r.height()) * sy) - y);
-    }
-    return QRhiScissor(r.x(), r.y(), r.width(), r.height());
+    return {vr.x(), renderer.deviceRect().bottom() - vr.bottom(), vr.width(), vr.height()};
 }
 
 QRhiScissor Renderer::scissorForClip(quint32 clipIndex) const
 {
-    return clipScissor(*this, clipIndex, m_clips, m_resolvedClips, m_resolvedClipDeviceRects, false);
+    const QRect r = *intersectScissors(clipIndex, m_clips, m_resolvedClips,
+                                       m_resolvedClipDeviceRects, deviceViewport(*this));
+    return QRhiScissor(r.x(), r.y(), r.width(), r.height());
 }
 
 void Renderer::prepareRenderNode(SlowElement &e)
@@ -2439,6 +2431,15 @@ static void setStencilOps(QRhiGraphicsPipeline *ps, const QRhiGraphicsPipeline::
     ps->setStencilTest(true);
     ps->setStencilFront(op);
     ps->setStencilBack(op);
+}
+
+static bool createSrb(QRhiShaderResourceBindings *&srb, const char *description)
+{
+    if (srb->create())
+        return true;
+    qCWarning(lcGpuRenderer, "Failed to create %s", description);
+    deleteAndNull(srb);
+    return false;
 }
 
 void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
@@ -2555,13 +2556,10 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
         if (!e.srb)
             e.srb = m_rhi->newShaderResourceBindings();
         e.srb->setBindings(bindings.cbegin(), bindings.cend());
-        if (sameLayout) {
+        if (sameLayout)
             e.srb->updateResources();
-        } else if (!e.srb->create()) {
-            qCWarning(lcGpuRenderer, "Failed to create slow-path srb");
-            deleteAndNull(e.srb);
+        else if (!createSrb(e.srb, "slow-path srb"))
             return;
-        }
     }
     if (reusePipeline)
         return;
@@ -2698,11 +2696,8 @@ static bool ensureStencilBindings(QRhi *rhi, QRhiBuffer *&ubuf, QRhiShaderResour
     if (!srb)
         srb = rhi->newShaderResourceBindings();
     srb->setBindings({ binding });
-    if (!srb->create()) {
-        qCWarning(lcGpuRenderer, "Failed to create stencil clip srb");
-        deleteAndNull(srb);
+    if (!createSrb(srb, "stencil clip srb"))
         return false;
-    }
     dirty = false;
     return true;
 }
@@ -2952,32 +2947,23 @@ quint32 Renderer::pushClip(QSGClipNode *clip, const BuildContext &ctx)
     if (ctx.clipIndex == ClipUnsupported)
         return ClipUnsupported;
 
-    if (!clip->isRectangular()) {
+    const bool rectangular = clip->isRectangular();
+    if (!rectangular) {
         const QSGGeometry *g = clip->geometry();
         if (!g || g->vertexCount() <= 0 || g->attributeCount() <= 0
                 || !slowTopology(g->drawingMode(), m_rhi))
             return ClipUnsupported;
     }
 
-    ClipRecord rec;
-    rec.bbox = clip->clipRect();
-    rec.local = ctx.local;
-    rec.rootIndex = ctx.rootSlot;
-    rec.parentIndex = ctx.clipIndex;
-    rec.node = clip;
-    rec.rectangular = clip->isRectangular();
-
     for (quint32 slot = ctx.rootSlot; slot && !m_roots[slot].hasClipsBelow; slot = m_roots[slot].parentSlot)
         m_roots[slot].hasClipsBelow = true;
 
     const quint32 index = quint32(m_clips.size());
-    m_clips.push_back(rec);
+    m_clips.emplace_back(clip->clipRect(), ctx.local, ctx.rootSlot, ctx.clipIndex, clip, rectangular);
     m_clipNodeToIndex.insert(clip, index);
-
-    const bool parentNonRect = rec.parentIndex != ClipNone
-            && m_clipChainHasNonRect[rec.parentIndex];
     m_clipChainHasNonAabb.push_back(0);
-    m_clipChainHasNonRect.push_back(parentNonRect || !rec.rectangular);
+    m_clipChainHasNonRect.push_back(!rectangular
+            || (ctx.clipIndex != ClipNone && m_clipChainHasNonRect[ctx.clipIndex]));
     return index;
 }
 
@@ -3035,10 +3021,11 @@ bool Renderer::resolveClip(size_t i, const QRect &deviceRect, const QMatrix4x4 &
         m_runClipsStale = true;
     m_resolvedClipDeviceRects[i] = devRect;
 
+    const QRect vp = deviceViewport(*this);
     const auto scenePoint = [&](int x, int y) {
-        return deviceRect.isEmpty() ? QPointF()
-                : invProj.map(QPointF(x * 2.0 / deviceRect.width() - 1,
-                                     y * 2.0 / deviceRect.height() - 1));
+        return vp.isEmpty() ? QPointF()
+                : invProj.map(QPointF((double(x) - vp.x()) * 2.0 / vp.width() - 1,
+                                     (double(y) - vp.y()) * 2.0 / vp.height() - 1));
     };
     const QPointF s0 = scenePoint(x1, y1);
     const QPointF s1 = scenePoint(x2, y2);
@@ -3064,18 +3051,20 @@ bool Renderer::resolvePatchedClips(bool rootsChanged)
         m_resolvedClipDeviceRects.resize(m_clips.size());
         m_clipsNeedResolveUpload = true;
     }
+    if (m_clips.empty())
+        return true;
     const QRect deviceRect = this->deviceRect();
     const QMatrix4x4 proj = projectionMatrixWithNativeNDC(0);
     const QMatrix4x4 invProj = proj.inverted();
     for (size_t i = 0; i < m_clips.size(); ++i) {
+        const ClipRecord &c = m_clips[i];
         if (full || (m_anyClipPatched && m_clipPatched[i])
-                || (rootsChanged && m_rootChanged[m_clips[i].rootIndex])) {
+                || (rootsChanged && m_rootChanged[c.rootIndex])) {
             if (!resolveClip(i, deviceRect, proj, invProj))
                 return false;
             if (!full)
                 m_dirtyClips.add(quint32(i));
         }
-        const ClipRecord &c = m_clips[i];
         m_clipChainHasNonAabb[i] = !c.rectangular || m_resolvedClips[i].kind != 0
                 || (c.parentIndex != ClipNone && m_clipChainHasNonAabb[c.parentIndex]);
     }
@@ -3189,11 +3178,10 @@ void Renderer::retargetTextureEntries(const void *source, QRhiTexture *newTextur
                 updateTextureSlot(set, slot, newTexture);
             continue;
         }
-        for (int e = 0; e < set.entries.size(); ++e) {
-            if (set.entries[e].source == source && set.entries[e].texture
-                    && set.entries[e].textureId != textureId) {
-                updateTextureSlot(set, e, newTexture);
-            }
+        for (int slot = 0; slot < set.entries.size(); ++slot) {
+            const TexRef &entry = set.entries[slot];
+            if (entry.source == source && entry.texture && entry.textureId != textureId)
+                updateTextureSlot(set, slot, newTexture);
         }
     }
 }
@@ -3212,9 +3200,24 @@ bool Renderer::TextureSet::hasSamplerConflict(const QRhiTexture *texture,
     return conflictingSampler(entries, texture, sampler);
 }
 
+static bool matchesTextureSlot(const TexRef &entry, const TexRef &tex)
+{
+    return entry == tex && entry.glyphCache == tex.glyphCache
+            && (!tex.glyphCache || entry.source == tex.source);
+}
+
 void Renderer::assignBindlessTextureSlot(quint32 p, bool existingOnly)
 {
+    constexpr quint32 materialMask = 0x1fffu;
     const TexRef &tex = m_primTex[p];
+    PrimRecord &prim = m_prims[p];
+    if (tex.glyphCache && p && m_primSet[p - 1] != AnySet
+            && prim.stateIndex == m_prims[p - 1].stateIndex && matchesTextureSlot(m_primTex[p - 1], tex)) {
+        m_primSet[p] = m_primSet[p - 1];
+        prim.kindTex = (prim.kindTex & materialMask) | (m_prims[p - 1].kindTex & ~materialMask);
+        ++m_textureSets[m_primSet[p]].refs[textureSlotIndex(prim, true)];
+        return;
+    }
     int pageIndex = -1;
     int slot = -1;
     for (int i = 0; i < int(m_textureSets.size()); ++i) {
@@ -3260,8 +3263,7 @@ void Renderer::assignBindlessTextureSlot(quint32 p, bool existingOnly)
     }
     ++set.refs[slot];
     m_primSet[p] = quint32(pageIndex);
-    m_prims[p].kindTex = (m_prims[p].kindTex & 0x1fffu)
-            | (quint32(slot) << 13) | (quint32(sampler) << 23);
+    prim.kindTex = (prim.kindTex & materialMask) | (quint32(slot) << 13) | (quint32(sampler) << 23);
 }
 
 static qsizetype appendTextureEntry(auto &sets, size_t &setIndex, const TexRef &tex,
@@ -3277,12 +3279,6 @@ static qsizetype appendTextureEntry(auto &sets, size_t &setIndex, const TexRef &
     set->entries.append(tex);
     set->refs.append(0);
     return set->entries.size() - 1;
-}
-
-static bool matchesTextureSlot(const TexRef &entry, const TexRef &tex)
-{
-    return entry == tex && entry.glyphCache == tex.glyphCache
-            && (!tex.glyphCache || entry.source == tex.source);
 }
 
 static void bindTextureSlot(auto &sets, size_t setIndex, qsizetype slot, const TexRef &tex,
@@ -3814,25 +3810,31 @@ void Renderer::classifyRunClips()
         run.hasClips = false;
         if (run.slow)
             continue;
-        bool simpleRun = simpleOpaque && run.opaque && run.arenaTopology == ArenaTopology::None;
-        for (quint32 j = 0; j < run.count && !run.hasClips; ++j) {
-            const PrimRecord &prim = m_prims[m_order[run.base + j]];
-            if (simpleRun)
-                simpleRun = isSimpleQuadMaterial(prim.kindTex);
-            const NodeStateRecord &state = m_states[prim.stateIndex];
-            if (state.clipIndex == ClipNone)
-                continue;
-            run.hasClips = !m_vertexClipping || run.arenaTopology != ArenaTopology::None
-                    || m_clipChainHasNonAabb[state.clipIndex] || !mapsAabbToAabb(state.xform)
-                    || !mapsAabbToAabb(m_roots[state.rootIndex].abs);
+        const auto order = std::span(m_order).subspan(run.base, run.count);
+        if (!m_clips.empty()) {
+            const NodeStateRecord *checked = nullptr;
+            for (quint32 i : order) {
+                const auto &state = m_states[m_prims[i].stateIndex];
+                if (state.clipIndex == ClipNone || &state == checked)
+                    continue;
+                if (!m_vertexClipping || run.arenaTopology != ArenaTopology::None
+                        || m_clipChainHasNonAabb[state.clipIndex] || !mapsAabbToAabb(state.xform)
+                        || !mapsAabbToAabb(m_roots[state.rootIndex].abs)) {
+                    run.hasClips = true;
+                    break;
+                }
+                checked = &state;
+            }
         }
         if (!gles && !deferBuiltin)
             continue;
         if (run.arenaTopology == ArenaTopology::None) {
             const unsigned bit = 1u << (2u * unsigned(!run.hasClips) + unsigned(!run.opaque));
             (deferBuiltin && run.hasSubpixelText ? subpixelRequired : quadRequired) |= bit;
-            if (run.opaque && !run.hasClips)
-                simpleOpaque &= simpleRun;
+            if (simpleOpaque && run.opaque && !run.hasClips)
+                simpleOpaque = std::ranges::all_of(order, [this](quint32 i) {
+                    return isSimpleQuadMaterial(m_prims[i].kindTex);
+                });
         } else if (deferBuiltin) {
             const unsigned index = unsigned(run.arenaFamily) * 8
                     + 4 * unsigned(run.arenaTopology != ArenaTopology::TriangleStrip)
@@ -3864,7 +3866,7 @@ void Renderer::classifyRunClips()
                 && mapsAabbToAabb(projectionMatrixWithNativeNDC(0));
         records.shaderClipRuns.clear();
         QBitArray shaderClipStates;
-        if (records.usesScissor) {
+        if (records.usesScissor && (quadRequired & 3u)) {
             struct Split { size_t run; quint32 base; };
             std::array<Split, 4> splits;
             size_t splitCount = 0;
@@ -3876,8 +3878,7 @@ void Renderer::classifyRunClips()
                     if (clip == previous)
                         continue;
                     if (j != run.base) {
-                        if (compactClip || splitCount == splits.size()
-                                || viewportRect().size() != deviceRect().size())
+                        if (compactClip || splitCount == splits.size())
                             return false;
                         splits[splitCount++] = {index, j};
                     }
@@ -4077,11 +4078,8 @@ void Renderer::structuralUpdateScene(QRhiResourceUpdateBatch *rub)
     assignIncrementalZ();
     buildDrawList();
     syncRootMatrixData();
-    if (m_clips.empty())
-        m_resolvedClips.clear();
-    else if (!resolveClips())
+    if (!resolveClips())
         return rebuildScene(rub);
-    m_clipsNeedResolveUpload = true;
 
     m_needsStructuralUpdate = false;
     m_drawListUploadPending = true;
@@ -4157,7 +4155,8 @@ bool Renderer::finishStatePatches()
                 m_rootChanged[s] = 0;
                 continue;
             }
-            if (mapsAabbToAabb(root.abs) != mapsAabbToAabb(abs))
+            if (m_vertexClipping && !m_clips.empty() && !m_runClipsStale
+                    && mapsAabbToAabb(root.abs) != mapsAabbToAabb(abs))
                 m_runClipsStale = true;
             const bool scaleChanged = !sameScale(root.abs, abs);
             root.abs = abs;
@@ -4272,10 +4271,9 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
             }
             if (const auto slow = m_primSlow[span.firstPrim]; slow != SlowNone)
                 m_slowElems[slow].needsPrepare = true;
-            if (state.clipIndex != ClipNone
-                    && mapsAabbToAabb(state.xform) != mapsAabbToAabb(local)) {
+            if (m_vertexClipping && state.clipIndex != ClipNone && !m_runClipsStale
+                    && mapsAabbToAabb(state.xform) != mapsAabbToAabb(local))
                 m_runClipsStale = true;
-            }
             const bool scaleChanged = stateChangeAffectsScale(
                     m_prims[span.firstPrim].kindTex & 0xffu, state.xform, local);
             memcpy(state.xform, local.constData(), 16 * sizeof(float));
@@ -4674,10 +4672,16 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     static_assert(sizeof(viewData) == sizeof(m_viewDataCache));
     const bool viewDataChanged = !m_viewDataCacheValid
             || memcmp(&viewData, m_viewDataCache, sizeof(viewData)) != 0;
-    if (viewDataChanged && !m_clips.empty() && !m_clipsNeedResolveUpload) {
-        if (!resolveClips())
-            return false;
-        m_runClipsStale = true;
+    auto *records = gles ? &glesRecords[this] : nullptr;
+    if (!m_clips.empty()) {
+        auto &origin = records ? records->clipOrigin : deferredQuadPipelines[this].clipOrigin;
+        const auto current = deviceViewport(*this).topLeft();
+        const bool moved = std::exchange(origin, current) != current;
+        if ((viewDataChanged || moved) && !m_clipsNeedResolveUpload) {
+            if (!resolveClips())
+                return false;
+            m_runClipsStale = true;
+        }
     }
     if (m_runClipsStale)
         classifyRunClips();
@@ -4752,9 +4756,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
             || !ensureData(m_gradientBuf, m_dirtyGradientWords, qMax<size_t>(2, m_gradientStopData.size()), 4)) {
         return false;
     }
-    GlesVertexRecords *records = nullptr;
-    if (gles) {
-        records = &glesRecords[this];
+    if (records) {
         if (!ensureData(records->prims, m_dirtyPrims, m_prims.size(), sizeof(PrimRecord))
                 || !ensureData(records->states, m_dirtyStates, m_states.size(), sizeof(NodeStateRecord))
                 || !ensureData(records->roots, m_dirtyRoots, m_roots.size(), 16 * sizeof(float))) {
@@ -5288,13 +5290,9 @@ bool Renderer::updateTextureSet(TextureSet &set, bool buffersChanged)
                         m_primBuf, m_stateBuf, m_cullActive ? m_culledOrderBuf : m_orderBuf,
                         m_clipBuf, m_rootBuf, m_gradientBuf);
     }
-    if (!needsCreate) {
-        set.srb->updateResources(QRhiShaderResourceBindings::BindingsAreSorted);
-    } else if (!set.srb->create()) {
-        qCWarning(lcGpuRenderer, "Failed to create shader resource bindings");
-        deleteAndNull(set.srb);
-        return false;
-    }
+    if (needsCreate)
+        return createSrb(set.srb, "shader resource bindings");
+    set.srb->updateResources(QRhiShaderResourceBindings::BindingsAreSorted);
     return true;
 }
 
@@ -5344,17 +5342,17 @@ bool Renderer::ensurePipelines()
                 const DeferredPipelineBuilder builder{m_rhi, m_shared, rt, m_srb, key, m_vertexClipping,
                     m_curveUnified, m_arenaIcbEnabled};
                 unsigned subpixelFallback = 0;
-                m_subpixelPipeline = m_subpixelNoClipPipeline = nullptr;
-                if (const unsigned clipped = startup->subpixelRequired & 0x3u) {
-                    m_subpixelPipeline = builder.quad(false, false, true);
-                    if (!m_subpixelPipeline)
-                        subpixelFallback |= clipped;
-                }
-                if (const unsigned unclipped = startup->subpixelRequired & 0xcu) {
-                    m_subpixelNoClipPipeline = builder.quad(false, true, true);
-                    if (!m_subpixelNoClipPipeline)
-                        subpixelFallback |= unclipped;
-                }
+                const auto subpixel = [&](bool noClip) -> QRhiGraphicsPipeline * {
+                    const unsigned required = startup->subpixelRequired & (noClip ? 0xcu : 0x3u);
+                    if (!required)
+                        return nullptr;
+                    auto *pipeline = builder.quad(false, noClip, true);
+                    if (!pipeline)
+                        subpixelFallback |= required;
+                    return pipeline;
+                };
+                m_subpixelPipeline = subpixel(false);
+                m_subpixelNoClipPipeline = subpixel(true);
 
                 QRhiGraphicsPipeline **quadSlots[] = {&m_opaquePipeline, &m_alphaPipeline,
                     &m_opaqueNoClipPipeline, &m_alphaNoClipPipeline};
@@ -5417,20 +5415,24 @@ bool Renderer::ensurePipelines()
             const bool basic = records.sceneIsBasic;
             const bool compact = records.sceneIsCompact;
             const bool scissor = records.usesScissor;
-            const bool split = compact && records.opaqueIsBasic && (!(records.requiredPipelines & 1u)
-                    || (scissor && records.shaderClipRuns.isEmpty()));
+            const bool split = compact && records.opaqueIsBasic
+                    && (!(records.requiredPipelines & 1u) || records.scissorOnly());
             auto &p = records.pipelines;
             const bool single = records.usesOnlyFirstSampler;
             auto &active = !basic ? p.standard : single ? p.singleSampler : p.basic;
             auto &clipped = compact ? p.compact : !scissor ? active.clipped
                     : single ? p.singleSamplerScissor : p.scissor;
-            auto &opaque = split ? p.scissor[0] : clipped[0];
+            const auto slotFor = [&](unsigned i) -> auto & {
+                if (!compact && i >= 2)
+                    return active.plain[i - 2];
+                return split && !(i & 1u) ? p.scissor[0] : clipped[i & 1u];
+            };
             unsigned pending = records.requiredPipelines;
             if (compact)
                 pending = (pending | (pending >> 2)) & 3u;
             for (; pending; pending &= pending - 1) {
                 const unsigned i = std::countr_zero(pending);
-                auto &slot = i == 0 ? opaque : i == 1 ? clipped[1] : active.plain[i - 2];
+                auto &slot = slotFor(i);
                 if (slot)
                     continue;
 #if defined(Q_OS_ANDROID) && QT_CONFIG(opengl)
@@ -5444,10 +5446,10 @@ bool Renderer::ensurePipelines()
                         i, compact, basic, scissor);
             }
             if (!pending) {
-                m_opaquePipeline = opaque.get();
-                m_alphaPipeline = clipped[1].get();
-                m_opaqueNoClipPipeline = compact ? m_opaquePipeline : active.plain[0].get();
-                m_alphaNoClipPipeline = compact ? m_alphaPipeline : active.plain[1].get();
+                m_opaquePipeline = slotFor(0).get();
+                m_alphaPipeline = slotFor(1).get();
+                m_opaqueNoClipPipeline = slotFor(2).get();
+                m_alphaNoClipPipeline = slotFor(3).get();
                 records.resolved = true;
                 break;
             }
@@ -5637,8 +5639,10 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
         return false;
     const int tilesX = int(columns);
     const int tilesY = int(rows);
+    using InverseRows = std::array<QVector4D, 3>;
+    static_assert(sizeof(InverseRows) == 48);
     if (size_t(tilesX) > maxTiles / size_t(tilesY)
-            || m_states.size() > std::numeric_limits<quint32>::max() / 48)
+            || m_states.size() > std::numeric_limits<quint32>::max() / sizeof(InverseRows))
         return false;
     const size_t tileCount = size_t(tilesX) * size_t(tilesY);
     size_t entryCount = 0;
@@ -5655,7 +5659,7 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
             for (int x = b.x0; x <= b.x1; ++x)
                 visit(tiles[size_t(y) * tilesX + x]);
     };
-    m_tileInvData.resize(qMax<size_t>(m_states.size(), 1) * 48);
+    m_tileInvData.resize(qMax<size_t>(m_states.size(), 1) * sizeof(InverseRows));
     quint32 previous = std::numeric_limits<quint32>::max();
     QMatrix4x4 m;
     for (quint32 p : m_paintOrder) {
@@ -5676,8 +5680,7 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
             const QMatrix4x4 inv = m.inverted(&invertible);
             if (!invertible)
                 return false;
-            const std::array rows{ inv.row(0), inv.row(1), inv.row(3) };
-            static_assert(sizeof(rows) == 48);
+            const InverseRows rows{ inv.row(0), inv.row(1), inv.row(3) };
             memcpy(m_tileInvData.data() + size_t(previous) * sizeof(rows), rows.data(), sizeof(rows));
         }
         const float margin = pr.antialiasingMargin();
@@ -5754,11 +5757,8 @@ bool Renderer::prepareTiledFrame(QRhiResourceUpdateBatch *rub)
             Binding::bufferLoad(11, fs, m_tileHeaderBuf),
             Binding::bufferLoad(tileEntryBufferBinding, fs, m_tileEntryBuf),
         });
-        if (!m_tileSrb->create()) {
-            qCWarning(lcGpuRenderer, "Failed to create tile eval SRB");
-            deleteAndNull(m_tileSrb);
+        if (!createSrb(m_tileSrb, "tile eval SRB"))
             return false;
-        }
         m_tileSrbDirty = false;
     }
 
@@ -5903,9 +5903,8 @@ void Renderer::render()
 
     DrawBindings bound;
     if (m_sceneReady) {
-        const QRect vr = viewportRect();
-        const QRhiViewport viewport(vr.x(), deviceRect().bottom() - vr.bottom(),
-                                    vr.width(), vr.height());
+        const QRect vr = deviceViewport(*this);
+        const QRhiViewport viewport(vr.x(), vr.y(), vr.width(), vr.height());
         recordDraws(rt.cb, viewport, bound);
         if (!wasReady && m_sceneReady) [[unlikely]]
             frameRetryRequested(this, usesGlesOrderBuffer(m_orderBuf)) = false;
@@ -6045,7 +6044,7 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
                 const bool scissor = records->usesScissor && run.hasClips
                         && (records->shaderClipRuns.isEmpty() || !records->shaderClipRuns.testBit(qsizetype(i)));
                 const quint32 index = scissor ? m_states[m_prims[m_order[run.base]].stateIndex].clipIndex : ClipNone;
-                clip = clipScissor(*this, index, m_clips, m_resolvedClips, m_resolvedClipDeviceRects, true);
+                clip = scissorForClip(index);
                 if (const auto rect = clip->scissor(); rect[2] <= 0 || rect[3] <= 0)
                     continue;
             }
@@ -6062,9 +6061,8 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
             }
             cb->draw(4, run.count);
         } else {
-            const int famIdx = int(run.arenaFamily);
-            const int topoIdx = run.arenaTopology == ArenaTopology::TriangleStrip ? 0 : 1;
-            bindRun(run, m_arenaPipelines[famIdx][topoIdx][run.opaque][!run.hasClips]);
+            const auto &family = m_arenaPipelines[std::to_underlying(run.arenaFamily)];
+            bindRun(run, family[run.arenaTopology != ArenaTopology::TriangleStrip][run.opaque][!run.hasClips]);
             if (boundArena != run.arenaFamily) {
                 const QRhiCommandBuffer::VertexInput vin[] = {
                     { m_arenaVbuf, 0 }, { m_arenaInstanceBuf, 0 }
