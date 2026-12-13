@@ -6,6 +6,7 @@
 
 #include <QtQuick/qsgflatcolormaterial.h>
 #include <QtQuick/qsgvertexcolormaterial.h>
+#include <QtQuick/private/qsgbatchrenderer_p.h>
 #include <QtQuick/private/qsgdefaultrendercontext_p.h>
 #include <QtQuick/private/qsgdefaultinternalrectanglenode_p.h>
 #include <QtQuick/private/qsgareaallocator_p.h>
@@ -131,46 +132,47 @@ enum class GlesShader {
 
 #if defined(Q_OS_ANDROID)
 constexpr char glesVertexPack[] =
-    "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";
+    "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"
+    "+peW+G/mtjh1zf9A/gd5OJ+0";
 
 constexpr char glesBasicVertexPack[] =
-    "AAAO53icrVfva9w2GFazDsZljFJG2EfBYNjZYXKXdBTCStlKWT5shKbJ1+D4lEStzzKyfbnc2P+3/2p7XkmWdT73sq41+CK/"
-    "ep/3x6NX0hvG2IjZ5xHePaaZYBlT+DtjJ6zAr2BLzDwllX/cwwaeL/F+xRbskjX4ZWwH7xfbAN8a5QreBPwIdgqvFYEolm3A"
-    "PQPMWM4kKzeC3HnY55ylrAZEw0AKMxb4eBvwG+dTQZ3IgfpDhBCfT9gFfAh2x87ZFYi5diRZGWO/9TA7JsYSDhR7Z1aihq5C"
-    "ioztOp2Xgf6TdvAUIAkOBOI7w2iFkTX30rjc8hDfe8anBDNvgvWn1YhceqMh6HdQqR2ZHwLuDgH3TIYKwA/Bvt4W8kMPUb/P"
-    "aNW6b3oeB994H/3Uze3+/f1C6Eqqgh9ODrioRqOq1k1W81Mt56M/RxzPQmRHXIusPu4+m8UbL2hkUfNM5UoH31Wd1uKkmIll"
-    "IHwvi9nbVnKdq7Tmq8CoWNY6PR79deyj+EPNxBlZcqHM0/qIL6+Vnoc2VJlmsr4Po8ll2XeulaqdLPBwIcXd+VVzHTootXqH"
-    "7MCKD27KS7kU+ZlcCQtvCklheDxfYAB5nt6rpo6ukKksbvjPfHIQ81b5Vt7clryp0nmZCz19BU9yDiKVnlXHA9DJFqgheAt2"
-    "ugVLVHhoi81VllLOACNkWTjWjJrjbVPzMOaQWIYWl81iSGfidQ6hU2WiEKeqGtJEzNc5LSjUjffFZbCSm/pHm/pYQKFlmg+p"
-    "HwTqpuBg3pbtSJoMbLIIThIiMiYlOR+3Ra3lTMSuVrSoG11wA40wHUVGl//Ap8+eNTHfb/XHnGbt5IsX/HkTxyii0Yj2GEcF"
-    "z2gQeGsdGEmZ6nSO4GWvnI38ckIsNFZsc0hnMy2qCvJeNgYwbnGxM2V4aEkDqBYo89eizm6joDjH3uyPLt/pGHTS29+/sEEf"
-    "0UHSzjmefJK/yLp6q17T1o0ecEcOYkv+R6B8kJM2SPy0OSbLYHwfjFebfvzcHQyY7OzCmVOCFs56/j3FOi+jzW3WxrW2Mr3y"
-    "IVuRYWxLlnqIF8T0sbgBZj7FyvSzWDnsrFh6/alvODaj/787nn3y7jCyan1vhKfvZkZH65vDuramp7Dj1Nd2h8852qirdV/O"
-    "zMCusHEmy9gpVVTebrTqFy5ugM914nSJ/RdOXb4bWQZ3UpekCdo2HAUu+fe/0nFt4856+8gqnBe48I6Wz6PMYZWcYYvJIlpP"
-    "EaeGuVV80P1uoSXBa9o5c2SXkPtj2yjGgzSVSb8L6iq7cjbsmvfKrjNDrFZJ0Lr4JoVkljpnySxpR5xvXJBdIbQ9lqeR6Zii"
-    "m/zyQmjU88krXFcTVMymHDfVJA6P9/bmJs465/s8Qs2ZPmPfngFlQs1isrzHfoic933upCs6SnE3jPkEF0RrHp0DrM5RBmVi"
-    "W0vAUQbtx+pu7PLwiCAa6iyi9tsA/ced1/eNhGG01yB2fYNZtrU+1Z4B1hF6vKTrDumG990MqUIrWRkLK8qY/NsJ8NruCppu"
-    "9YOFPjSwoIt2vQnEYek7ZdNcJL7vRaFTn091Hv5D8C9pV0VD";
+    "AAAO53icrVdta9xGEB47LhS5lBCK6ceBQpAcIe7OdggcF0IaQv2hxdixvx6ytLY3kbRitdLJF/z/+q9a9kWrPd3l3DQRHGh3"
+    "55mXZ2ZHcwDggX52AOAAOBBIgAGHFE6hgBQItADwTIr8Yx7Y8PwAAD9CA3OooQGAXQB4sg3wixKuIAECBRA4AwaVBElftgEP"
+    "FDCBDCiUa07uPm4zhxgEEOBAIYbMAPe2AX82NhlkihyAvccIkXw+hSugQGABl3ANNdwYkvQewB8DzK7ysQQODD6qTAigwKAA"
+    "gH0j88aRf9q9PIMSKLRAIIMLoLAEYtS9USa3PE8UpaViI4dzJ/8yG74Jz9sE/RUqEIbMLwH3NwEPVIQMxBdhP21z+bFHUn+o"
+    "stavocuZWe8A7Lzsz/b//q0hvKKswKPxCEnleZXgdSLwjNPc++whIjYkOUZOEjHtl3VzbjdqWghMWMa4s65ELMhpkZLW2fxE"
+    "i/RDt3OTsVjg0lFKWsHjqfcwtV78xVJyITUZV/JYHGN7w3ju6mBlnFBx73qT0XJonDMmzJ5j4YqSxeV1feMaKDn7SBJBWWGd"
+    "m2BJW5Jd0CXR8Lqg0g2Lx4aSxdTzsvie1cK/pkVKi1uc4XgUYCd8R2/vSqyrOC8zwifvsOQ0PycJ42k13QAdb4EqgrdgJ1uw"
+    "kgoL7bAZS2IZM85wFCAtDGtKzPC2LnkUIKuFZqiZ180mmbGVOcJmXiWkIGes2iQ5CfAmkwmthbbezJ1Mrssfr8vnsSCcxtkm"
+    "8ZEjrgqumZuy9aiKQAd7xioqEb5SSaXxsCtqTlMSmFrhRNS8QAX1aSF8X8nic5ycnNQBHnbyIcpTffj6Nb6qg2DqPXievGOY"
+    "sTiVL461zoDaKWMe5zjTJ9PB/nwsWaj1to4hTlNOqgpnw2gUIOxwgVGleOhIwxkK0pLsPRHJne8UZ2jVvjDxTkIcBfI3vL84"
+    "Uwt/FHVnhicb5Fsqqg/svby6/iPmpIFAk/8VKOvkuHMyCG2MUeu83zvvy3U79mwRhDo6nTjVJWTitOU/Y8Fp669fs86vlcwM"
+    "ykfq8hVjW6Lkm3gJQvxa3AZmvkXL5LtoOeq1aHpt11ccq7f/fztOvvl2qL1q9W643Xc9ouPVy6FNa9UTnHXiK7fDxuyv1dWq"
+    "LaNmw63QfkZtYIQqWd7mbTksXMbE9+o4fWD/hVMT71qUzjepD1I5rQeOooyTT7/Ldq39Tgb3SAtcFoznx+0rPzFYRlPMY1r4"
+    "qyFymquvinV6OC10JFhJfaZadomzvm0rwWAjTWU0nIL6yq6MDp3zQdn1aiSrVeSMLnZIkXuaOqNJpbQnzg4uCeMF4botT3w1"
+    "Mfm32fyKcEHa03fyizQOQlw/eI7jwG3v3ZdbctYbP0S/itRIhoe6B5SRHBaj9h5foG+sH6LZXcpWOopGIY6jkVU/rxucYU5b"
+    "v4z0aBm1sni7xXIRmjgswvFGThZ+t1ZAu1hYeTtIKEYHA2I/N6i0rcypugdoQ5Qson46lF94O81I0ZJV0VJpWMqIpX19cJvN"
+    "u1shjzt5J9FHCuZM0WY2wdlK6RthNVxEdu598OQflT1Z5+4fgn8BaeBFQw==";
 
 constexpr char glesClipPack[] =
     "AAAPeXicnVdbb9s2FGa2FitcoCiGoc8sBgTSani62ElcL8Ha9GEF+hBgj0VgMBLlCJUlQxcn7uAf11/WnUPqQt1sqAQUmIff"
@@ -276,25 +278,25 @@ constexpr char glesCompactPack[] =
 
 
 constexpr char glesCompactVertexPack[] =
-    "AAAQnnicrVfrb9s2EGea7gG1GIqtK/aRwIBByhzPbycwWhRFUSzfjLTJ10CR6ISNLBl6+LX2H90/s90dKYmyZSfBRoCGdLrf"
-    "7x48HmnGmMXUOID5I5uxmEk2ZWcsZD4TbElSGP/owWrG9zTn7Ipl8MvYE5iH+wCvSDkBCxM2Zi7YdMFmoqHf7IO+JOgdOIkO"
-    "jrW7jP0E8+k+4A8EREs+QCSqw/z2fjcxCSkB3wEsJTd/hvnd/dY8FrEAZqyt7c3iS50UDyyGMMcARFuHMA/ud9MDSxLWb3Pl"
-    "nuyD4qK/YJcAFGzBLtg1rOCEqdVUMsb+3MA8IV+xUCL2GXQ8yImE5xDkz7TOW0P/Rf6A1SXBLwGefoSnNTwpurdMFdHOcUhh"
-    "5sV5TlYxrT5lyNbhWXXQX0AlhcVLAbQL+KwO+IoijAC4C/Z8n8v3DUz9EcNKKd9xPDXeYR4Mym/P//51LuJERiHvtltcJJaV"
-    "pHHmpfxSisXFdTax/rI4jKmb9vgsjj4LLwXtEQnnwuvwmVyK4KNci5H1dWRZWSgnUTwt8HwODyAP3FWUpfa1DH0Z3vDXvN1y"
-    "eK58K29uZzxL3OksEHHnPViS03PhRbGfjGqg7T3QJHVTsQfb2YONoygtoDk2iDwXYwYwuCxDnskwJQ/PQl8sRzV6XYeDROVn"
-    "fpXN63T6Dp8EbmoqJv5k7MbuNKnT7xn6mQbcQVhjcKROf1Dl74F67PpS1ukON7hRWSzT2H0n01pnWo7J60VBFNeptQu1Lobn"
-    "iVCMo1rCjukB5hdYAznTGbYkBRzT0gCDRJRNehI1GgoDpSt94eiSjUWaxSEnqA2fbZt0+W+80+9nDj/K9Rscv6qPb97wk8xx"
-    "oJYti2o+Fq7/KXbDBCvG3qqY1L0OREMZ4a7vxyJJNhxAGhszRQ5jRj9FH4LITe1UwNb5IFLv1tY8mqEBCXbAr8eh+O862Dbi"
-    "/yNH53/g6JYcKqPzSPqQDxnaeY7UXsKihyIw9lT121UbN0CmxCrXqAvCjZIg7UYOcoo2hesITe013xOE0XMaRE+eGxTZ/Pzx"
-    "JDWLoqMjTigOEUs3ANYHsRTLYpIUW/WhLN0qS0lSE1xB7mytSgfU8wCaq63PXexylUWj3rxj1a46+bp1K8GRbCMys8c3NGse"
-    "W68am64WIu4BCymPyjMNe1BQbHDyzdzwVUuaZjsTfaxecrS53vo42C5ekg93ZaKfWxo4hqd4OO121Di6cvSwkgI45yGDgFNp"
-    "ugmuLkly9h46IhSnKYAuaGyeDgfaUMSAJahiMpOA55BZC2vdZLX9CbdhKCVo9dB7v3zhxfsQ+m1FcLIpaLdAQlSqaeCoujSh"
-    "UlWONVew/ErQ5sc67uYy33dfy5KnA6n0MTc3yDaNERuEF99IOtaaff4HvC7V5miuodyarVa7pUZv2Dsd9vrtbqvfPTnttXqd"
-    "08HJsK/tF0mlygM2W4dyRD2quV44UMuQr0LcacJxe6wCbcMzHl3KF4OSYkG2apkccXujwo9UNydbyxV53uBES3YfCCepBrcI"
-    "bEQHNx7wRMV3zG0dFkBbzUoWyguP2gmllrlUIkjExnrkwT4uVgxvK9dmArZCmMqlrbo+pUo/rhcNXX47g1F1sVxVSq64rmGX"
-    "pdUsN0wjbx/5vtK3NVJFq7nU7PXGFU19pIsYQsKZ691dhJCD3vKkNLPE0tls8FuG83ua2lxdm94pAeppUWgWV7Sy/a2MI2Wm"
-    "2xoSwb+AZvn/AS9f5ebL9aBvbJ8/hfMLdL5QXSgodK1xaSX/SpcN/OeDdw3zL9K/qXyg2w==";
+    "AAAQznicrVdbi9tGFD5JekNpS2jT0McDhSBtFFW+rTcYLyGE0LyZ3F6NVhpvJtHFjEa27Ca/vWXOjC62ZW9CKzBIM+f7zv3M"
+    "GAAs0M8tAPgFliCAQwIvIYUIGJS0CgD/mAc6nh/ot4I5FLACgNsAcOcU4AEJ5xDBAmYQgIAAEsgN9NtT0PsE/QicDJwZcwF+"
+    "BYBvTgF/JqDSFAEHrsQB4LubzVRBkAR8BhwkmfkbAHx/s7YQMoghA2G0nYzifROUEBikwGAGGem6o5Jzs5khxMBheZC526eg"
+    "Kun34B1wYLCGt3AFBSxMNvUawF97mNtkqyqUDD4AgxAkcMggBYC7RuZpS/5e9aKqi0MJDGJ4DRy2wAzdU1NER5875GZVnK9I"
+    "qwprRBGyjXtWF/R3yEFCABLYUeDdLuAD8jADeRT24ymTb3pU6M+oUppvqOrEfN8CuHXe7P1k/bFiIudZioOejyy3rFyKIpT4"
+    "jrP126tiYf1tISImgRziUmQfWCh5lk5occXCPi55yeLXfMsm1ueJZRUpX2QiqfG44mw9saw42GSFtK94GvH0GqfY8x2shN/z"
+    "6/dLLPIgWcZM9J/jUvDkFQszEeWTDmjvBDSXgWQnsP0TWJFlsoZW2DgLA+UzTtF3kKdY8FSShS/TiJWTDrmBg1khdXxW82LV"
+    "JTNycBEHsi2YR4tZIIIk75IftuQLA/jI02gmeNIlf77LP8TVXAQR512y4z1uJcxKKYJnXHYa4ztt3jCLM9El1qvFBsq9kKVs"
+    "lnUS9tsWqPiu5mHMlybCFieHBaVmluVcoWyS40rC1ZhcCh4xx5SsYLIQKRLU5qm0bZLFh9gfjQoHzyp5F9Wu3ry8xIvCcSbW"
+    "Z8uimhcsiN6IIM1VxdgHFSODq5i5WgkGUSRYnu8ZoGhsFSkyWEX0TfYizgJpS1ay+AWT4Xvb8BgGF33HcVz8OhQ+Ms72FP4/"
+    "cvT/B45Bw6Ejusp4hEnAU7uKke4lVfQ4bffU7t68pxqg0Ms61koWp/slQdJuBXLqMaXyGEqc4gknWjPHJXqyvEVRrF59PUlH"
+    "Uox3xJkEkgkexDjFL2Kp09ImqVv1S1kGuywNSYdzNblzkJU+TmsHvM3B9kBNuZ2k0Ww+krV5v8rbYMc5WtvzrD3jXcNa+Tbc"
+    "9c1UCxEPcaqFJ82ZpmZQXDc42dZu+F1NhuYwEiNVvWSotz3YPD8sXlofH4vEqNJ07rQsVYfTcUNbR1eFHu+EYMWEZCVOTZiu"
+    "4/k7Wnn5HB9iz8X2wuUltpqnj2EmUiZwSl+2ZmoHQZ1D7VrYmiFr9C/Qtm1bC02xXzj46RPW3+PC2V242F/o+YXjEJUeGurZ"
+    "NWlBpaoN8zaOi3qhh4+N315Z9d3n2qaavnAOafWLtylbLUIH2OQAf17sG0faMQnENadj0Bvhn5gEpW4mb+ui7/l+z9fPcDx8"
+    "Mh6OegN/NLh4MvSH/SfnF+ORsbdOAlUqTtE2Np7RTPO2awcfqQDXy33Pd8hxNXU831FHnbalRUm+KLbdsjpDe68jzvT0J13l"
+    "hix3kWhJ7xfCadWAfQK3vJsXK5wa/x6jbdzCM/S9nSg0FyTdOY1UO7UsztlePipnv85X5d5BrNsBOHAh4aWtTwkKlXndrl1T"
+    "Tked0XVRbtp+NNc7NZUpm02DudW4qfrQ3O5IVGmtVttnQ+tKpzfp4qYg6TIIP75NM5EMy4tGTalKZ/9AOFBc3et0Mw5s+qYA"
+    "6Ld1LVlf6ZpxuWn119KMQUXE2dpr/m+oy1rTfJWct+04r2rj18r4WnStodfxfNZoqXbpcqL+Kam7Sfsv1b+q+qzP";
 #endif
 
 QShader loadGlesShader(GlesShader shader)
@@ -519,18 +521,57 @@ struct QuadBlock {
         return offscreen(top, bottom, matrix[13], view[5], view[13])
                 || offscreen(left, right, matrix[12], view[0], view[12]);
     }
+
+    static void extend(std::vector<QuadBlock> &blocks, size_t quads, auto &&include)
+    {
+        const size_t count = (quads + Size - 1) / Size;
+        const size_t limit = std::min(count, blocks.size() + 128);
+        blocks.reserve(count);
+        while (blocks.size() < limit) {
+            const size_t first = blocks.size() * Size;
+            const size_t end = std::min(first + Size, quads);
+            auto &block = blocks.emplace_back();
+            for (size_t j = first; j < end; ++j) {
+                if (!include(block, j)) {
+                    block.root = InvalidRoot;
+                    break;
+                }
+            }
+        }
+    }
+
+    static bool trim(quint32 &base, quint32 &count, auto &&hidden)
+    {
+        const quint32 end = base + count;
+        while (base < end && hidden(base))
+            base = (base / Size + 1) * Size;
+        if (base >= end)
+            return false;
+        quint32 last = end;
+        while (last > base && hidden(last - 1))
+            last = (last - 1) / Size * Size;
+        count = last - base;
+        return true;
+    }
 };
 
-static constexpr auto maliInset = [] consteval {
+namespace MaliG72 {
+constexpr quint64 VendorId = 0x13b5;
+constexpr quint64 DeviceId = 0x62210030;
+constexpr char DeviceName[] = "Mali-G72 MP3";
+constexpr unsigned Units = 128;
+constexpr unsigned Padding = 3 * Units;
+constexpr unsigned MinWidth = 256;
+constexpr float MaxHeight = 178;
+constexpr auto Inset = [] consteval {
     std::array<quint8, 2049> inset{};
-    constexpr unsigned units = 128;
-    constexpr unsigned reciprocal = (1u << 23) * units;
-    for (unsigned width = 256; width < inset.size(); ++width) {
-        const unsigned padded = (width + 3) * units;
+    constexpr unsigned reciprocal = (1u << 23) * Units;
+    for (unsigned width = MinWidth; width < inset.size(); ++width) {
+        const unsigned padded = width * Units + Padding;
         unsigned best = reciprocal % padded;
         for (unsigned step = reciprocal / padded + 1; ; ++step) {
             const unsigned span = (reciprocal - step / 8) / step;
-            if (span + units < padded)
+            if (span + Units < padded)
                 break;
             if (const unsigned error = reciprocal - step * span; error < best) {
                 best = error;
@@ -542,6 +583,7 @@ static constexpr auto maliInset = [] consteval {
     }
     return inset;
 }();
+}
 
 struct OpaqueInterior {
     quint32 index;
@@ -905,6 +947,15 @@ struct DeferredPipelineBuilder {
     }
 };
 
+#if defined(Q_OS_ANDROID) && QT_CONFIG(opengl)
+bool supportsGles31(QRhi *rhi)
+{
+    const auto *handles = static_cast<const QRhiGles2NativeHandles *>(rhi->nativeHandles());
+    const auto *context = handles ? handles->context : nullptr;
+    return context && context->isOpenGLES() && context->format().version() >= std::pair{3, 1};
+}
+#endif
+
 bool usesGlesRecords(const QRhi *rhi)
 {
 #if defined(Q_OS_ANDROID)
@@ -955,11 +1006,8 @@ struct StartupProgram
 #if QT_CONFIG(opengl)
     static bool compatibleGles(QRhi *rhi)
     {
-        if (!rhi || !usesGlesRecords(rhi) || !rhi->isFeatureSupported(QRhi::PipelineCacheDataLoadSave))
-            return false;
-        const auto *handles = static_cast<const QRhiGles2NativeHandles *>(rhi->nativeHandles());
-        const auto *context = handles ? handles->context : nullptr;
-        return context && context->isOpenGLES() && context->format().version() >= std::pair{3, 1};
+        return rhi && usesGlesRecords(rhi) && rhi->isFeatureSupported(QRhi::PipelineCacheDataLoadSave)
+                && supportsGles31(rhi);
     }
 
     void compileGles(QOffscreenSurface *surface, const QSurfaceFormat &format)
@@ -1431,8 +1479,13 @@ static void initBindlessLayout(SharedState *shared)
 
 bool Renderer::isSupported(QRhi *rhi, QSGRendererInterface::RenderMode renderMode)
 {
-    if (!rhi || renderMode != QSGRendererInterface::RenderMode2D)
+    if (!rhi || renderMode != QSGRendererInterface::RenderMode2D || rhi->backend() == QRhi::D3D11)
         return false;
+
+#if defined(Q_OS_ANDROID) && QT_CONFIG(opengl)
+    if (rhi->backend() == QRhi::OpenGLES2 && !supportsGles31(rhi))
+        return false;
+#endif
 
     if (!rhi->isFeatureSupported(QRhi::Compute) || !rhi->isFeatureSupported(QRhi::Instancing))
         return false;
@@ -1535,10 +1588,8 @@ Renderer::Renderer(QSGDefaultRenderContext *ctx, QSGRendererInterface::RenderMod
 #if defined(Q_OS_ANDROID)
     if (m_cullEnabled && cull.isEmpty() && !thresholdOk && !m_shared->bindlessLayout
             && m_rhi->backend() == QRhi::Vulkan) {
-        constexpr quint64 armVendorId = 0x13b5;
-        constexpr quint64 maliG72DeviceId = 0x62210030;
         const auto driver = m_rhi->driverInfo();
-        if (driver.vendorId == armVendorId && driver.deviceId == maliG72DeviceId)
+        if (driver.vendorId == MaliG72::VendorId && driver.deviceId == MaliG72::DeviceId)
             m_cullEnabled = false;
     }
 #endif
@@ -1594,6 +1645,7 @@ void Renderer::logFeatures()
     }
 
     const char *arenaReason = !arenaRequested() ? "QSG_GPU_ARENA=0"
+            : gles ? "requires storage-buffer vertex path"
             : !m_arenaSupported ? "QRhi::BaseInstance unsupported" : nullptr;
     feature("Arena geometry", m_arenaSupported, arenaReason);
     const bool arenaMdi = m_arenaSupported && m_arenaMdiEnabled;
@@ -1645,8 +1697,46 @@ void Renderer::logFeatures()
     }
 }
 
+namespace {
+
+class MultiviewBatch final : public QSGBatchRenderer::Renderer
+{
+public:
+    using QSGBatchRenderer::Renderer::Renderer;
+    using QSGBatchRenderer::Renderer::releaseCachedResources;
+
+    void draw(const QSGRenderer &source)
+    {
+        setRenderTarget(source.renderTarget());
+        setRootNode(source.rootNode());
+        setDevicePixelRatio(source.devicePixelRatio());
+        setDeviceRect(source.deviceRect());
+        setViewportRect(source.viewportRect());
+        setInvertFrontFace(source.invertFrontFace());
+        setClearColor(source.clearColor());
+        for (int i = 0; i < source.projectionMatrixCount(); ++i)
+            setProjectionMatrix(source.projectionMatrix(i), i);
+        for (int i = 0; i < source.projectionMatrixWithNativeNDCCount(); ++i)
+            setProjectionMatrixWithNativeNDC(source.projectionMatrixWithNativeNDC(i), i);
+        nodeUpdater()->updateStates(rootNode());
+        render();
+    }
+};
+
+static MultiviewBatch *multiviewBatch(const QSGRenderer *owner)
+{
+    for (QObject *child : owner->children()) {
+        if (auto *batch = dynamic_cast<MultiviewBatch *>(child))
+            return batch;
+    }
+    return nullptr;
+}
+
+}
+
 Renderer::~Renderer()
 {
+    delete multiviewBatch(this);
     destroyGpuResources();
     releaseSharedState(m_context, m_shared);
     m_shared = nullptr;
@@ -1712,6 +1802,8 @@ void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
                  | QSGNode::DirtyGeometry | QSGNode::DirtyMaterial | QSGNode::DirtyForceUpdate)) {
         ++m_contentGeneration;
     }
+    if (m_needsFullRebuild && multiviewBatch(this)) [[unlikely]]
+        return;
 
     if (state == QSGNode::DirtyForceUpdate && node->type() == QSGNode::TransformNodeType
             && !m_dirtyStateRoots.empty() && m_dirtyStateRoots.back() == node) {
@@ -1802,7 +1894,10 @@ void Renderer::nodeWasRemoved(QSGNode *node)
 
 void Renderer::releaseCachedResources()
 {
-    destroyGpuResources();
+    if (auto *batch = multiviewBatch(this))
+        batch->releaseCachedResources();
+    else
+        destroyGpuResources();
     m_needsFullRebuild = true;
 }
 
@@ -4864,24 +4959,13 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         if (uploadDrawList || m_dirtyPrims.isValid() || m_dirtyStates.isValid()) {
             blocks.clear();
         } else if (m_dirtyRoots.isValid() && !m_cullActive && m_order.size() >= QuadBlock::MinQuads) {
-            const size_t count = (m_order.size() + QuadBlock::Size - 1) / QuadBlock::Size;
-            const size_t limit = std::min(count, blocks.size() + 128);
-            blocks.reserve(count);
-            while (blocks.size() < limit) {
-                const size_t first = blocks.size() * QuadBlock::Size;
-                const size_t end = std::min(first + QuadBlock::Size, m_order.size());
-                auto &block = blocks.emplace_back();
-                for (size_t j = first; j < end; ++j) {
-                    const quint32 i = m_order[j];
-                    const quint32 shape = m_primIsCore[i] && i ? i - 1 : i;
-                    const auto &p = m_prims[shape];
-                    if (m_primSlow[i] != SlowNone || m_arenaRefs[i].topology != ArenaTopology::None
-                            || p.stateIndex != m_prims[i].stateIndex || !block.include(p, m_states[p.stateIndex])) {
-                        block.root = QuadBlock::InvalidRoot;
-                        break;
-                    }
-                }
-            }
+            QuadBlock::extend(blocks, m_order.size(), [&](QuadBlock &block, size_t j) {
+                const quint32 i = m_order[j];
+                const quint32 shape = m_primIsCore[i] && i ? i - 1 : i;
+                const auto &p = m_prims[shape];
+                return m_primSlow[i] == SlowNone && m_arenaRefs[i].topology == ArenaTopology::None
+                        && p.stateIndex == m_prims[i].stateIndex && block.include(p, m_states[p.stateIndex]);
+            });
         }
         auto &cache = quad->interiors;
         if (uploadDrawList) {
@@ -4912,7 +4996,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
                 && std::abs(viewData.projection[5]) == viewData.pixelSize[1]
                 && std::abs(viewData.projection[12]) == 1 && std::abs(viewData.projection[13]) == 1;
         if (!quad->maliG72)
-            quad->maliG72 = m_rhi->driverInfo().deviceName.contains("Mali-G72 MP3");
+            quad->maliG72 = m_rhi->driverInfo().deviceName.contains(MaliG72::DeviceName);
         for (auto &entry : interiors) {
             const auto &core = m_prims[entry.index];
             const auto &shape = m_prims[entry.index - 1];
@@ -4931,10 +5015,12 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
             OpaqueInterior next{ entry.index, qint8(a), aligned, a >= 0 ? shape.rect[a] + inset : 0,
                                  a >= 0 ? shape.rect[a + 2] - 2 * inset : 0 };
             if (*quad->maliG72 && pixelGrid && a == 1 && shape.extra[0] == 0 && shape.extra[2] == 1
-                    && shape.rect[3] <= 178) {
+                    && shape.rect[3] <= MaliG72::MaxHeight) {
                 const float width = shape.rect[2];
-                if (width >= 256 && width < maliInset.size() && width == std::trunc(width))
-                    next.marginScale = 384.f / (384 - maliInset[int(width)]);
+                if (width >= MaliG72::MinWidth && width < MaliG72::Inset.size()
+                        && width == std::trunc(width))
+                    next.marginScale = float(MaliG72::Padding)
+                            / (MaliG72::Padding - MaliG72::Inset[int(width)]);
             }
             if (entry != next) {
                 if (entry.marginScale != next.marginScale || (entry.axis == -2 && *quad->maliG72))
@@ -4957,29 +5043,31 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
             std::swap(core.rect[entry.axis + 2], entry.size);
         }
     };
-    swapInteriors();
 #endif
-    if (records) {
-        if (records->sceneIsBasic || records->sceneIsCompact)
-            records->storageStale |= m_fullUploadPending || m_dirtyPrims.isValid() || m_dirtyStates.isValid();
-        uploadRecordChanges(rub, records->prims.get(), records->storageStale ? nullptr : m_primBuf,
-                            std::as_bytes(std::span(m_prims)), sizeof(PrimRecord), m_dirtyPrims, m_fullUploadPending);
-        const bool maskClips = records->sceneIsCompact && records->usesScissor;
-        const bool maskChanged = std::exchange(records->clipIndicesMasked, maskClips) != maskClips;
-        records->storageStale |= maskClips;
-        uploadRecordChanges(rub, records->states.get(), records->storageStale ? nullptr : m_stateBuf,
-                            std::as_bytes(std::span(m_states)), sizeof(NodeStateRecord), m_dirtyStates,
-                            m_fullUploadPending || maskChanged, maskClips ? &ClipNone : nullptr,
-                            records->shaderClipStates);
-        uploadRecordChanges(rub, records->roots.get(), nullptr, std::as_bytes(std::span(m_rootMatrixData)),
-                            16 * sizeof(float), m_dirtyRoots, m_fullUploadPending);
-    } else {
-        upload(m_primBuf, m_prims, m_dirtyPrims);
-        upload(m_stateBuf, m_states, m_dirtyStates);
-    }
+    {
 #if defined(Q_OS_ANDROID)
-    swapInteriors();
+        swapInteriors();
+        const auto restoreInteriors = qScopeGuard(swapInteriors);
 #endif
+        if (records) {
+            if (records->sceneIsBasic || records->sceneIsCompact)
+                records->storageStale |= m_fullUploadPending || m_dirtyPrims.isValid() || m_dirtyStates.isValid();
+            uploadRecordChanges(rub, records->prims.get(), records->storageStale ? nullptr : m_primBuf,
+                                std::as_bytes(std::span(m_prims)), sizeof(PrimRecord), m_dirtyPrims, m_fullUploadPending);
+            const bool maskClips = records->sceneIsCompact && records->usesScissor;
+            const bool maskChanged = std::exchange(records->clipIndicesMasked, maskClips) != maskClips;
+            records->storageStale |= maskClips;
+            uploadRecordChanges(rub, records->states.get(), records->storageStale ? nullptr : m_stateBuf,
+                                std::as_bytes(std::span(m_states)), sizeof(NodeStateRecord), m_dirtyStates,
+                                m_fullUploadPending || maskChanged, maskClips ? &ClipNone : nullptr,
+                                records->shaderClipStates);
+            uploadRecordChanges(rub, records->roots.get(), nullptr, std::as_bytes(std::span(m_rootMatrixData)),
+                                16 * sizeof(float), m_dirtyRoots, m_fullUploadPending);
+        } else {
+            upload(m_primBuf, m_prims, m_dirtyPrims);
+            upload(m_stateBuf, m_states, m_dirtyStates);
+        }
+    }
     if (uploadDrawList && orderBytes)
         rub->uploadStaticBuffer(m_orderBuf, 0, quint32(orderBytes), m_order.data());
     if (!gles)
@@ -5881,6 +5969,25 @@ void Renderer::render()
     if (m_shared->layerAtlas)
         m_shared->layerAtlas->flush(rt.cb);
 
+    if (auto *batch = m_needsFullRebuild ? multiviewBatch(this) : nullptr;
+            batch || (rt.multiViewCount >= 2 && (m_rhi->backend() == QRhi::OpenGLES2
+                                                 || m_rhi->backend() == QRhi::Vulkan))) [[unlikely]] {
+        if (!batch) {
+            destroyGpuResources();
+            m_needsFullRebuild = true;
+            m_sceneReady = false;
+            clearAll(m_dirtyStateRoots, m_dirtyPrimNodes, m_nodeToPrim, m_nodeToSlow, m_slowElems,
+                     m_primTex, m_roots, m_nodeToRootSlot, m_promotedRoots, m_opacityCulledNodes,
+                     m_slackNodes, m_clipNodeToIndex, m_clips);
+            batch = new MultiviewBatch(m_context, QSGRendererInterface::RenderMode2D);
+            batch->setParent(this);
+        }
+        const auto &callbacks = m_renderPassRecordingCallbacks;
+        batch->setRenderPassRecordingCallbacks(callbacks.start, callbacks.end, callbacks.userData);
+        batch->draw(*this);
+        return;
+    }
+
     QElapsedTimer timer;
     const bool logFrames = lcGpuRenderer().isDebugEnabled();
     if (logFrames)
@@ -6023,17 +6130,8 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
             boundArena.reset();
         } else if (run.arenaTopology == ArenaTopology::None) {
 #if defined(Q_OS_ANDROID)
-            if (!blocks.empty()) {
-                const quint32 end = run.base + run.count;
-                while (run.base < end && hidden(run.base))
-                    run.base = ((run.base / QuadBlock::Size) + 1) * QuadBlock::Size;
-                if (run.base >= end)
-                    continue;
-                quint32 last = end;
-                while (last > run.base && hidden(last - 1))
-                    last = ((last - 1) / QuadBlock::Size) * QuadBlock::Size;
-                run.count = last - run.base;
-            }
+            if (!blocks.empty() && !QuadBlock::trim(run.base, run.count, hidden))
+                continue;
 #endif
             auto *pipeline = run.hasClips ? m_subpixelPipeline : m_subpixelNoClipPipeline;
             if (!run.hasSubpixelText || !pipeline)
