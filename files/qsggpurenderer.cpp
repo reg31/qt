@@ -372,78 +372,74 @@ constexpr char vulkanVertexBase64[] =
     "Z73jvrG3lu9h+qvdKTa7e5gBania70A1DLGk2Iao4Qi5jdhQtXshyBZIKeoOzwwfyHtL+MUdYyv/f76ZtY4xuOne42O1+ynce6zjt/0navhxci6SM1DK"
     "epfUcK93WQ1Pep9S7wand1UN93qfqeFJ7z/UG+T0PlfDvd4Xaniqr3a12BEHbELeluorM/lKfpsCG6+Gr2G/wH0ssM8lyKRr1fBfdE+q/w==";
 constexpr char vulkanFragmentBase64[] =
-    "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"
-    "vzn27rAds/B/d3ejjw==";
+    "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";
 
 QByteArray decodeVulkanSpirv(const char *base64, QByteArrayView sha)
 {
@@ -464,7 +460,7 @@ QShader optimizedVulkanShader(QShader shader, bool vertex)
         spirv = decoded;
     } else if (!vertex && sha == "ab8b3626258e6956c5d118bc7ef37c515c9978a5648b1291696bbe3d84d77f69") {
         static const QByteArray decoded = decodeVulkanSpirv(vulkanFragmentBase64,
-            "4e12615de79a0466fa8695b88c1d919cb53488c5620227b8c51b3b9223e801dc");
+            "e19ebb5d4db2f93b8c2dfa29b0307aeff38c3a06a4bf4c346d0c01418464fe81");
         spirv = decoded;
     }
     if (spirv.isEmpty())
@@ -1785,10 +1781,17 @@ static bool isInternalRect(const QSGNode &node)
             && typeid(node) == typeid(QSGDefaultInternalRectangleNode);
 }
 
-static bool isStandaloneSmoothMesh(const QSGGeometryNode &node)
+static bool requiresMaterialShader(const QSGGeometryNode &node, const QRhi *rhi)
 {
     const auto *material = node.activeMaterial();
-    return material && typeid(*material) == typeid(QSGSmoothColorMaterial) && !isInternalRect(node);
+    if (!material)
+        return false;
+    if (typeid(*material) == typeid(QSGFlatColorMaterial)) {
+        const auto &color = static_cast<const QSGFlatColorMaterial *>(material)->color();
+        return color.spec() == QColor::ExtendedRgb || color.rgba64() != QRgba64::fromArgb32(color.rgba());
+    }
+    return typeid(*material) == typeid(QSGSmoothColorMaterial) && (!isInternalRect(node)
+            || (usesGlesRecords(rhi) && node.geometry() && node.geometry()->vertexCount() > 4));
 }
 
 static void queueStructuralUpdate(std::vector<QSGNode *> &pending,
@@ -2204,6 +2207,35 @@ static QMatrix4x4 xformMatrix(const float *xform)
     return m;
 }
 
+static const QColor *flatColor(const QSGGeometryNode *node, quint32 kind)
+{
+    if ((kind & (BaseOpaqueBit | 0xffu)) != quint32(MaterialKind::FlatColor))
+        return nullptr;
+    const auto *material = node->activeMaterial();
+    if (!material || typeid(*material) != typeid(QSGFlatColorMaterial))
+        return nullptr;
+    return &static_cast<const QSGFlatColorMaterial *>(material)->color();
+}
+
+static float quadOpacity(const QSGGeometryNode *node, quint32 kind, float inherited)
+{
+    const auto *color = flatColor(node, kind);
+    return color ? inherited * color->alphaF() : inherited;
+}
+
+static float applyFlatColor(const QSGGeometryNode *node, std::span<BuiltPrim> built, float inherited)
+{
+    if (built.size() == 1 && !built.front().baseOpaque
+            && built.front().arenaTopology == ArenaTopology::None) {
+        auto &prim = built.front().prim;
+        if (const auto *color = flatColor(node, prim.kindTex)) {
+            prim.color = qRgb(color->blue(), color->green(), color->red());
+            return inherited * color->alphaF();
+        }
+    }
+    return inherited;
+}
+
 static NodeStateRecord makeStateRecord(const QMatrix4x4 &local, float opacity,
                                        quint32 clipIndex, quint32 rootIndex)
 {
@@ -2599,6 +2631,12 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
     if (e.renderNode)
         return prepareRenderNode(e);
 
+    const NodeStateRecord &nsr = m_states[e.stateIndex];
+    if (nsr.clipIndex != ClipNone && !e.stencil && isInternalRect(*e.node)) {
+        const auto scissor = scissorForClip(nsr.clipIndex);
+        if (const auto rect = scissor.scissor(); rect[2] <= 0 || rect[3] <= 0)
+            return;
+    }
     QSGMaterial *material = e.node->activeMaterial();
     if (!e.needsPrepare && staticColorMaterial(*material))
         return;
@@ -2606,7 +2644,6 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
     const bool dynamicPipeline = shader->flags().testFlag(QSGMaterialShader::UpdatesGraphicsPipelineState);
     const bool reusePipeline = !e.needsPrepare && e.pipeline && !dynamicPipeline;
     QSGMaterialShaderPrivate *sd = QSGMaterialShaderPrivate::get(shader);
-    const NodeStateRecord &nsr = m_states[e.stateIndex];
 
     m_current_model_view_matrix = m_roots[nsr.rootIndex].abs * xformMatrix(nsr.xform);
     m_current_determinant = m_current_model_view_matrix.determinant();
@@ -3052,6 +3089,10 @@ void Renderer::stampStencilChain(StencilChain &chain, const QRhiViewport &viewpo
 
 void Renderer::drawSlowElement(const SlowElement &e, const QRhiViewport &viewport)
 {
+    const auto scissor = scissorForClip(m_states[e.stateIndex].clipIndex);
+    if (const auto rect = scissor.scissor(); (rect[2] <= 0 || rect[3] <= 0)
+            && !e.stencil && isInternalRect(*e.node))
+        return;
     if (!e.pipeline || !e.srb) {
         m_sceneReady = false;
         return;
@@ -3061,7 +3102,7 @@ void Renderer::drawSlowElement(const SlowElement &e, const QRhiViewport &viewpor
     if (e.pipeline->flags().testFlag(QRhiGraphicsPipeline::UsesBlendConstants))
         cb->setBlendConstants(e.blendConstant);
     cb->setViewport(viewport);
-    cb->setScissor(scissorForClip(m_states[e.stateIndex].clipIndex));
+    cb->setScissor(scissor);
     if (e.stencil)
         cb->setStencilRef(e.stencilRef);
     cb->setShaderResources(e.srb);
@@ -3624,13 +3665,16 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
                             || (xformChanged && stateChangeAffectsScale(
                                     m_prims[span.firstPrim].kindTex & 0xffu, state.xform,
                                     ctx.local));
-                    if (xformChanged || state.opacity != ctx.opacity || state.clipIndex != ctx.clipIndex) {
-                        const bool opaque = ctx.opacity > 0.999f;
+                    const float opacity = span.primCount == 1
+                            && m_arenaRefs[span.firstPrim].topology == ArenaTopology::None
+                            ? quadOpacity(gn, m_prims[span.firstPrim].kindTex, ctx.opacity) : ctx.opacity;
+                    if (xformChanged || state.opacity != opacity || state.clipIndex != ctx.clipIndex) {
+                        const bool opaque = opacity > 0.999f;
                         if (opaque != (state.opacity > 0.999f)) {
                             for (quint32 p = span.firstPrim; p < span.firstPrim + span.primCount; ++p)
                                 m_primIsOpaque[p] = opaque && (m_prims[p].kindTex & BaseOpaqueBit);
                         }
-                        state = makeStateRecord(ctx.local, ctx.opacity, ctx.clipIndex, ctx.rootSlot);
+                        state = makeStateRecord(ctx.local, opacity, ctx.clipIndex, ctx.rootSlot);
                         m_dirtyStates.add(span.stateIndex);
                     }
                     if (scaleChanged)
@@ -3650,7 +3694,7 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
 
             built.clear();
             const QMatrix4x4 abs = m_roots[ctx.rootSlot].abs * ctx.local;
-            if (forceSlow || isStandaloneSmoothMesh(*gn) || !buildPrimsForNode(gn, abs, rub, &built)) {
+            if (forceSlow || requiresMaterialShader(*gn, m_rhi) || !buildPrimsForNode(gn, abs, rub, &built)) {
                 if (m_structuralWalk) {
                     m_structuralAbort = true;
                     return;
@@ -3663,8 +3707,9 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
                 break;
 
             const quint32 stateIndex = allocateStateSlot();
+            const float opacity = applyFlatColor(gn, built, ctx.opacity);
             m_states[stateIndex] =
-                    makeStateRecord(ctx.local, ctx.opacity, ctx.clipIndex, ctx.rootSlot);
+                    makeStateRecord(ctx.local, opacity, ctx.clipIndex, ctx.rootSlot);
 
             const bool slackable = m_slackNodes.contains(gn) && std::ranges::all_of(built, [](const BuiltPrim &bp) {
                 return bp.arenaTopology == ArenaTopology::None && !bp.baseOpaque;
@@ -4483,7 +4528,10 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
         if (const auto it = m_nodeToPrim.constFind(gn); it != m_nodeToPrim.cend()) {
             const PrimSpan span = it.value();
             NodeStateRecord &state = m_states[span.stateIndex];
-            const bool opaque = opacity > 0.999f;
+            const float effective = span.primCount == 1
+                    && m_arenaRefs[span.firstPrim].topology == ArenaTopology::None
+                    ? quadOpacity(gn, m_prims[span.firstPrim].kindTex, opacity) : opacity;
+            const bool opaque = effective > 0.999f;
             if (opaque != (state.opacity > 0.999f)) {
                 for (quint32 p = span.firstPrim; p < span.firstPrim + span.primCount; ++p) {
                     const auto kindTex = m_prims[p].kindTex;
@@ -4506,7 +4554,7 @@ bool Renderer::patchStateSubtree(QSGNode *node, const QMatrix4x4 &local, float o
             const bool scaleChanged = stateChangeAffectsScale(
                     m_prims[span.firstPrim].kindTex & 0xffu, state.xform, local);
             memcpy(state.xform, local.constData(), 16 * sizeof(float));
-            state.opacity = opacity;
+            state.opacity = effective;
             m_dirtyStates.add(span.stateIndex);
             if (scaleChanged)
                 refreshScaleDependentPrims(gn, span, local);
@@ -4534,7 +4582,7 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     }
 
     const PrimSpan span = it.value();
-    const NodeStateRecord &state = m_states[span.stateIndex];
+    NodeStateRecord &state = m_states[span.stateIndex];
     const quint32 first = span.firstPrim;
     const quint32 oldKindTex = m_prims[first].kindTex;
     if (span.primCount == 1 && (oldKindTex & 0xffu) == quint32(MaterialKind::FlatColor)
@@ -4604,7 +4652,7 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     });
 
     QVarLengthArray<BuiltPrim, 16> built;
-    if (isStandaloneSmoothMesh(*gn) || !buildPrimsForNode(gn, abs, rub, &built))
+    if (requiresMaterialShader(*gn, m_rhi) || !buildPrimsForNode(gn, abs, rub, &built))
         return false;
     if (quint32(built.size()) > span.capacity) {
         m_slackNodes.insert(gn);
@@ -4613,6 +4661,20 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
         return false;
     }
 
+    const bool flatQuad = span.primCount == 1 && m_arenaRefs[first].topology == ArenaTopology::None
+            && (oldKindTex & 0xffu) == quint32(MaterialKind::FlatColor);
+    float inherited = state.opacity;
+    if (flatQuad && !(oldKindTex & BaseOpaqueBit) && (m_prims[first].color >> 24) == 255) {
+        QVarLengthArray<qreal, 8> opacities;
+        for (auto *n = gn->parent(); n && n != rootNode(); n = n->parent()) {
+            if (n->type() == QSGNode::OpacityNodeType)
+                opacities.append(static_cast<QSGOpacityNode *>(n)->opacity());
+        }
+        inherited = 1;
+        for (const auto value : std::views::reverse(opacities))
+            inherited *= value;
+    }
+    const float opacity = applyFlatColor(gn, built, inherited);
     DirtyRange gradientInPlace{ 1024 };
     size_t droppedNewStopWords = 0;
     bool keepsNewStops = false;
@@ -4640,9 +4702,17 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
             }
             m_primTex[p] = bp.tex;
         }
-        if (quint8(bp.baseOpaque && state.opacity > 0.999f) != m_primIsOpaque[p]
-                || bp.promotedCore != bool(m_primIsCore[p]))
+        if (bp.promotedCore != bool(m_primIsCore[p]))
             return false;
+        const bool opaque = bp.baseOpaque && opacity > 0.999f;
+        if (opaque != bool(m_primIsOpaque[p])) {
+            if (!flatQuad || built.size() != 1 || bp.promotedCore
+                    || bp.prim.kindTex != quint32(MaterialKind::FlatColor)
+                    || bp.arenaTopology != ArenaTopology::None)
+                return false;
+            m_primIsOpaque[p] = opaque;
+            m_drawListUploadPending = true;
+        }
         const ArenaRef &ref = m_arenaRefs[p];
         if (bp.arenaTopology != ref.topology
                 || bp.arenaVertexCount != ref.vertexCount
@@ -4706,6 +4776,10 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
         m_nodeToPrim.insert(gn, updated);
     }
 
+    if (state.opacity != opacity) {
+        state.opacity = opacity;
+        m_dirtyStates.add(span.stateIndex);
+    }
     gradientWasteOnFailure.dismiss();
     if (keepsNewStops) {
         m_gradientWasteWords += droppedNewStopWords;
@@ -4733,7 +4807,8 @@ bool Renderer::patchFlatQuadTransform(QSGTransformNode *transform, const QMatrix
         return false;
 
     NodeStateRecord &state = m_states[it->stateIndex];
-    if (state.clipIndex != ClipNone || state.opacity != opacity)
+    if (state.clipIndex != ClipNone
+            || state.opacity != quadOpacity(leaf, m_prims[it->firstPrim].kindTex, opacity))
         return false;
 
     const QMatrix4x4 matrix = parentMatrix * transform->matrix();
