@@ -474,7 +474,7 @@ QShader optimizedVulkanShader(QShader shader, bool vertex)
 #if defined(Q_OS_ANDROID)
 struct QuadBlock {
     static constexpr quint32 Size = 32;
-    static constexpr size_t MinQuads = 2048;
+    static constexpr size_t MinQuads = 2 * Size;
     static constexpr quint32 InvalidRoot = std::numeric_limits<quint32>::max();
     static constexpr float MaxCoordinate = 0x1p20f;
 
@@ -489,25 +489,35 @@ struct QuadBlock {
                 && std::abs(m[12]) <= MaxCoordinate && std::abs(m[13]) <= MaxCoordinate;
     }
 
-    bool include(const PrimRecord &prim, const NodeStateRecord &state)
+    bool include(quint32 slot, const float *matrix, std::span<const float, 4> rect, float pad = 0)
     {
-        if ((root != InvalidRoot && root != state.rootIndex) || !translation(state.xform)
-                || !std::ranges::all_of(prim.rect, [](float v) { return std::abs(v) <= MaxCoordinate; }))
+        if ((root != InvalidRoot && root != slot) || !translation(matrix)
+                || !std::ranges::all_of(rect, [](float v) { return std::abs(v) <= MaxCoordinate; }))
             return false;
-        const float pad = (prim.kindTex & 0xffu) == quint32(MaterialKind::RoundedRect)
-                ? 1.5f / std::max(0.001f, prim.extra[2]) : 0;
-        const float x = prim.rect[0] + state.xform[12];
-        const float y = prim.rect[1] + state.xform[13];
-        root = state.rootIndex;
-        left = std::min(left, x + std::min(0.f, prim.rect[2]) - pad);
-        top = std::min(top, y + std::min(0.f, prim.rect[3]) - pad);
-        right = std::max(right, x + std::max(0.f, prim.rect[2]) + pad);
-        bottom = std::max(bottom, y + std::max(0.f, prim.rect[3]) + pad);
+        const float x = rect[0] + matrix[12];
+        const float y = rect[1] + matrix[13];
+        root = slot;
+        left = std::min(left, x + std::min(0.f, rect[2]) - pad);
+        top = std::min(top, y + std::min(0.f, rect[3]) - pad);
+        right = std::max(right, x + std::max(0.f, rect[2]) + pad);
+        bottom = std::max(bottom, y + std::max(0.f, rect[3]) + pad);
         return true;
     }
 
-    bool outside(const float *matrix, const float *view) const
+    bool include(const ClipRecord &c)
     {
+        const float rect[] = { float(c.bbox.x()), float(c.bbox.y()),
+                               float(c.bbox.width()), float(c.bbox.height()) };
+        return c.rectangular && include(c.rootIndex, c.local.constData(), rect);
+    }
+
+    bool outside(const auto &roots, const float *view) const
+    {
+        if (root >= roots.size())
+            return false;
+        const auto *matrix = roots[root].abs.constData();
+        if (!translation(matrix))
+            return false;
         const auto offscreen = [](float a, float b, float offset, float scale, float bias) {
             constexpr float guard = 4;
             const float start = (a + offset - guard) * scale + bias;
@@ -536,15 +546,15 @@ struct QuadBlock {
         }
     }
 
-    static bool trim(quint32 &base, quint32 &count, auto &&hidden)
+    static bool trim(quint32 &base, quint32 &count, std::span<const quint8> hidden)
     {
         const quint32 end = base + count;
-        while (base < end && hidden(base))
-            base = (base / Size + 1) * Size;
+        while (base < end && hidden[base / Size])
+            base += std::min(end - base, Size - base % Size);
         if (base >= end)
             return false;
         quint32 last = end;
-        while (last > base && hidden(last - 1))
+        while (last > base && hidden[(last - 1) / Size])
             last = (last - 1) / Size * Size;
         count = last - base;
         return true;
@@ -626,6 +636,7 @@ struct RendererData {
     std::vector<OpaqueInterior> interiors;
     std::optional<bool> maliG72;
     std::vector<QuadBlock> blocks;
+    std::vector<quint8> hidden;
 #endif
 };
 
@@ -702,6 +713,7 @@ struct DeferredQuadPipelines : RendererData {
     unsigned required = 0;
     unsigned subpixelRequired = 0;
 #if defined(Q_OS_ANDROID)
+    std::vector<QuadBlock> clipBlocks;
     ClipRanges scissors;
 #elif defined(Q_OS_WIN)
     QBitArray fragmentClips;
@@ -714,10 +726,22 @@ struct DeferredQuadPipelines : RendererData {
 
 thread_local std::unordered_map<const Renderer *, DeferredQuadPipelines> deferredQuadPipelines;
 
-bool &frameRetryRequested(const Renderer *renderer, bool gles)
+RendererData &rendererData(const Renderer *renderer, bool gles)
 {
-    return gles ? glesRecords[renderer].retryRequested : deferredQuadPipelines[renderer].retryRequested;
+    return gles ? static_cast<RendererData &>(glesRecords[renderer]) : deferredQuadPipelines[renderer];
 }
+
+#if defined(Q_OS_ANDROID)
+std::span<const quint8> hiddenBlocks(const Renderer *renderer, bool gles, size_t count)
+{
+    if (count < QuadBlock::MinQuads)
+        return {};
+    const auto &hidden = rendererData(renderer, gles).hidden;
+    if (hidden.size() != (count + QuadBlock::Size - 1) / QuadBlock::Size)
+        return {};
+    return hidden;
+}
+#endif
 
 bool canDeferQuadPipelines(const QRhi *rhi)
 {
@@ -1781,7 +1805,7 @@ static bool isInternalRect(const QSGNode &node)
             && typeid(node) == typeid(QSGDefaultInternalRectangleNode);
 }
 
-static bool requiresMaterialShader(const QSGGeometryNode &node, const QRhi *rhi)
+static bool requiresMaterialShader(const QSGGeometryNode &node)
 {
     const auto *material = node.activeMaterial();
     if (!material)
@@ -1791,7 +1815,7 @@ static bool requiresMaterialShader(const QSGGeometryNode &node, const QRhi *rhi)
         return color.spec() == QColor::ExtendedRgb || color.rgba64() != QRgba64::fromArgb32(color.rgba());
     }
     return typeid(*material) == typeid(QSGSmoothColorMaterial) && (!isInternalRect(node)
-            || (usesGlesRecords(rhi) && node.geometry() && node.geometry()->vertexCount() > 4));
+            || (node.geometry() && node.geometry()->vertexCount() > 4));
 }
 
 static void queueStructuralUpdate(std::vector<QSGNode *> &pending,
@@ -1985,6 +2009,14 @@ static bool mapsAabbToAabb(const QMatrix4x4 &m)
 {
     return mapsAabbToAabb(m.constData());
 }
+
+#if defined(Q_OS_ANDROID)
+static bool canTrimBlocks(const float *view, const QRect &viewport, const QRect &device)
+{
+    return viewport == device && viewport.topLeft().isNull()
+            && !view[1] && !view[4] && !view[8] && !view[9] && mapsAabbToAabb(view);
+}
+#endif
 
 #if defined(Q_OS_WIN)
 static bool nearestSampleIsStable(float origin, float pixels, int texels)
@@ -2669,8 +2701,7 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
         m_current_uniform_data = nullptr;
         if (changed || e.needsPrepare) {
             const auto &data = sd->masterUniformData;
-            auto &cache = usesGlesOrderBuffer(m_orderBuf) ? glesRecords.at(this).uniforms
-                                                         : deferredQuadPipelines.at(this).uniforms;
+            auto &cache = rendererData(this, usesGlesOrderBuffer(m_orderBuf)).uniforms;
             const bool cached = qint64(e.ubufOffset) + data.size() <= cache.size();
             if (!cached || e.needsPrepare || QByteArrayView(cache).sliced(e.ubufOffset, data.size()) != data) {
                 if (cached)
@@ -2866,6 +2897,18 @@ void Renderer::prepareSlowElements(QRhiResourceUpdateBatch *rub)
         markAllSlowElementsDirty();
 
     prepareStencilChains(rub);
+#if defined(Q_OS_ANDROID)
+    const auto hidden = hiddenBlocks(this, usesGlesOrderBuffer(m_orderBuf), m_order.size());
+    if (!hidden.empty() && m_slowElems.size() >= QuadBlock::MinQuads) {
+        for (auto run : m_runs) {
+            if (!run.slow || !QuadBlock::trim(run.base, run.count, hidden))
+                continue;
+            for (quint32 i : std::span(m_order).subspan(run.base, run.count))
+                prepareSlowElement(m_slowElems[m_primSlow[i]], rub);
+        }
+        return;
+    }
+#endif
     for (SlowElement &e : m_slowElems)
         prepareSlowElement(e, rub);
 }
@@ -3209,6 +3252,12 @@ bool Renderer::resolveClip(size_t i, const QRect &deviceRect, const QMatrix4x4 &
     const auto [x1, x2] = interval(0, deviceRect.width());
     const auto [y1, y2] = interval(1, deviceRect.height());
     const QRect devRect(x1, y1, x2 - x1, y2 - y1);
+    if (!m_slowElems.empty() && m_slowElems.size() == m_prims.size()) {
+        m_resolvedClipDeviceRects[i] = devRect;
+        m_resolvedClips[i].kind = 0;
+        m_resolvedClips[i].parentIndex = c.parentIndex;
+        return true;
+    }
     if (!m_runClipsStale && m_resolvedClipDeviceRects[i].isEmpty() != devRect.isEmpty()
             && usesGlesRecords(m_rhi))
         m_runClipsStale = true;
@@ -3249,12 +3298,41 @@ bool Renderer::resolvePatchedClips(bool rootsChanged)
     const QRect deviceRect = this->deviceRect();
     const QMatrix4x4 proj = projectionMatrixWithNativeNDC(0);
     const QMatrix4x4 invProj = proj.inverted();
+#if defined(Q_OS_ANDROID)
+    std::span<const QuadBlock> groups;
+    if (m_anyClipPatched && !m_slowElems.empty())
+        rendererData(this, usesGlesRecords(m_rhi)).blocks.clear();
+    if (m_clips.size() >= 4 * QuadBlock::Size && !m_slowElems.empty() && m_rhi->backend() == QRhi::Vulkan) {
+        auto &blocks = deferredQuadPipelines[this].clipBlocks;
+        if (full || m_anyClipPatched) {
+            blocks.clear();
+        } else if (rootsChanged && m_slowElems.size() == m_prims.size() && m_nodeToSlow.isEmpty()
+                   && canTrimBlocks(proj.constData(), viewportRect(), deviceRect)) {
+            QuadBlock::extend(blocks, m_clips.size(), [&](QuadBlock &block, size_t j) {
+                return block.include(m_clips[j]);
+            });
+            groups = blocks;
+        }
+    }
+    bool hidden = false;
+#else
+    constexpr bool hidden = false;
+#endif
     for (size_t i = 0; i < m_clips.size(); ++i) {
         const ClipRecord &c = m_clips[i];
+#if defined(Q_OS_ANDROID)
+        if (i % QuadBlock::Size == 0)
+            hidden = i / QuadBlock::Size < groups.size()
+                    && groups[i / QuadBlock::Size].outside(m_roots, proj.constData());
+#endif
         if (full || (m_anyClipPatched && m_clipPatched[i])
                 || (rootsChanged && m_rootChanged[c.rootIndex])) {
-            if (!resolveClip(i, deviceRect, proj, invProj))
+            if (hidden) {
+                m_resolvedClips[i].kind = 0;
+                m_resolvedClipDeviceRects[i] = {};
+            } else if (!resolveClip(i, deviceRect, proj, invProj)) {
                 return false;
+            }
             if (!full)
                 m_dirtyClips.add(quint32(i));
         }
@@ -3694,7 +3772,7 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
 
             built.clear();
             const QMatrix4x4 abs = m_roots[ctx.rootSlot].abs * ctx.local;
-            if (forceSlow || requiresMaterialShader(*gn, m_rhi) || !buildPrimsForNode(gn, abs, rub, &built)) {
+            if (forceSlow || requiresMaterialShader(*gn) || !buildPrimsForNode(gn, abs, rub, &built)) {
                 if (m_structuralWalk) {
                     m_structuralAbort = true;
                     return;
@@ -4652,7 +4730,7 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     });
 
     QVarLengthArray<BuiltPrim, 16> built;
-    if (requiresMaterialShader(*gn, m_rhi) || !buildPrimsForNode(gn, abs, rub, &built))
+    if (requiresMaterialShader(*gn) || !buildPrimsForNode(gn, abs, rub, &built))
         return false;
     if (quint32(built.size()) > span.capacity) {
         m_slackNodes.insert(gn);
@@ -5026,10 +5104,10 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     const quint64 orderBytes = quint64(m_order.size()) * sizeof(quint32);
     const quint64 orderBufferBytes = m_shared->bindlessLayout ? ((orderBytes + 15) & ~quint64(15)) : orderBytes;
     auto resetOnFailure = qScopeGuard([this, gles] {
-        const bool retried = frameRetryRequested(this, gles);
+        const bool retried = rendererData(this, gles).retryRequested;
         releaseCachedResources();
         if (retried)
-            frameRetryRequested(this, gles) = true;
+            rendererData(this, gles).retryRequested = true;
     });
     bool srbInvalid = false;
     const auto ensureUniform = [&](QRhiBuffer *&buf, bool isStatic) {
@@ -5172,15 +5250,34 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     std::span<OpaqueInterior> interiors;
     if (quad) {
         auto &blocks = quad->blocks;
+        auto &hidden = quad->hidden;
+        hidden.clear();
         if (uploadDrawList || m_dirtyPrims.isValid() || m_dirtyStates.isValid()) {
             blocks.clear();
         } else if (m_dirtyRoots.isValid() && !m_cullActive && m_order.size() >= QuadBlock::MinQuads) {
             QuadBlock::extend(blocks, m_order.size(), [&](QuadBlock &block, size_t j) {
                 const quint32 i = m_order[j];
+                if (m_primSlow[i] != SlowNone) {
+                    const auto &e = m_slowElems[m_primSlow[i]];
+                    const auto clip = m_states[e.stateIndex].clipIndex;
+                    if (clip == ClipNone || !e.node || !isInternalRect(*e.node)
+                            || m_clipChainHasNonRect[clip])
+                        return false;
+                    return block.include(m_clips[clip]);
+                }
                 const quint32 shape = m_primIsCore[i] && i ? i - 1 : i;
                 const auto &p = m_prims[shape];
-                return m_primSlow[i] == SlowNone && m_arenaRefs[i].topology == ArenaTopology::None
-                        && p.stateIndex == m_prims[i].stateIndex && block.include(p, m_states[p.stateIndex]);
+                const auto &state = m_states[p.stateIndex];
+                return m_arenaRefs[i].topology == ArenaTopology::None
+                        && p.stateIndex == m_prims[i].stateIndex
+                        && block.include(state.rootIndex, state.xform, p.rect, p.antialiasingMargin());
+            });
+        }
+        const auto *view = viewData.projection;
+        if (!blocks.empty() && !m_cullActive && canTrimBlocks(view, vpr, deviceRect())) {
+            hidden.resize((m_order.size() + QuadBlock::Size - 1) / QuadBlock::Size);
+            std::ranges::transform(blocks, hidden.begin(), [&](const QuadBlock &block) {
+                return block.outside(m_roots, view);
             });
         }
         auto &cache = quad->interiors;
@@ -5302,7 +5399,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         }, lastClip);
     }
 #endif
-    else
+    else if (m_slowElems.size() != m_prims.size())
         upload(m_clipBuf, m_resolvedClips, m_dirtyClips, 1, m_clipsNeedResolveUpload);
     m_clipsNeedResolveUpload = false;
     upload(m_arenaVbuf, m_arenaVertexData, m_dirtyArenaVerts);
@@ -5321,7 +5418,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         dirty->reset();
 
     if (!m_slowElems.empty()) {
-        auto &data = records ? static_cast<RendererData &>(*records) : deferredQuadPipelines[this];
+        auto &data = rendererData(this, gles);
         data.uniforms.resizeForOverwrite(qMin(m_slowUbufBytes, RendererData::UniformCacheLimit));
         auto &previous = data.materialView;
         const RendererData::MaterialView current{vpr.topLeft(), deviceRect().topLeft(),
@@ -6242,12 +6339,12 @@ void Renderer::render()
         const QRhiViewport viewport(vr.x(), vr.y(), vr.width(), vr.height());
         recordDraws(rt.cb, viewport, bound);
         if (!wasReady && m_sceneReady) [[unlikely]]
-            frameRetryRequested(this, usesGlesOrderBuffer(m_orderBuf)) = false;
+            rendererData(this, usesGlesOrderBuffer(m_orderBuf)).retryRequested = false;
     }
     if (!m_sceneReady && !m_order.empty() && rt.multiViewCount < 2
             && rt.rt->resourceType() == QRhiResource::SwapChainRenderTarget && !m_rhi->isDeviceLost()) {
         auto *sc = static_cast<QRhiSwapChainRenderTarget *>(rt.rt)->swapChain();
-        if (sc && sc->window() && !std::exchange(frameRetryRequested(this, usesGlesRecords(m_rhi)), true)) {
+        if (sc && sc->window() && !std::exchange(rendererData(this, usesGlesRecords(m_rhi)).retryRequested, true)) {
             qCWarning(lcGpuRenderer, "Scene preparation failed; requesting one redraw");
             QMetaObject::invokeMethod(sc->window(), &QWindow::requestUpdate, Qt::QueuedConnection);
         }
@@ -6299,29 +6396,7 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
         }
     };
 #if defined(Q_OS_ANDROID)
-    std::span<const QuadBlock> blocks;
-    if (!m_cullThisFrame && m_order.size() >= QuadBlock::MinQuads
-            && m_viewDataCacheValid && m_viewDataCache[1] == 0 && m_viewDataCache[4] == 0
-            && m_viewDataCache[8] == 0 && m_viewDataCache[9] == 0 && mapsAabbToAabb(m_viewDataCache)) {
-        if (records)
-            blocks = records->blocks;
-        else if (const auto it = deferredQuadPipelines.find(this); it != deferredQuadPipelines.end())
-            blocks = it->second.blocks;
-    }
-    quint32 lastRoot = QuadBlock::InvalidRoot;
-    const float *translation = nullptr;
-    const auto hidden = [&](quint32 index) {
-        const quint32 k = index / QuadBlock::Size;
-        if (k >= blocks.size())
-            return false;
-        const auto &block = blocks[k];
-        if (block.root != lastRoot) {
-            lastRoot = block.root;
-            const float *m = lastRoot < m_roots.size() ? m_roots[lastRoot].abs.constData() : nullptr;
-            translation = m && QuadBlock::translation(m) ? m : nullptr;
-        }
-        return translation && block.outside(translation, m_viewDataCache);
-    };
+    const auto hidden = hiddenBlocks(this, gles, m_order.size());
 #endif
     quint32 activeStencil = ClipNone;
     int lastStencilRef = 0;
@@ -6329,6 +6404,9 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
     for (size_t i = 0; i < m_runs.size(); ++i) {
 #if defined(Q_OS_ANDROID)
         Run run = m_runs[i];
+        if ((run.slow || run.arenaTopology == ArenaTopology::None) && !hidden.empty()
+                && !QuadBlock::trim(run.base, run.count, hidden))
+            continue;
 #else
         const Run &run = m_runs[i];
 #endif
@@ -6361,10 +6439,6 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
             viewportSet = false;
             boundArena.reset();
         } else if (run.arenaTopology == ArenaTopology::None) {
-#if defined(Q_OS_ANDROID)
-            if (!blocks.empty() && !QuadBlock::trim(run.base, run.count, hidden))
-                continue;
-#endif
             auto *pipeline = run.hasClips ? m_subpixelPipeline : m_subpixelNoClipPipeline;
             if (!run.hasSubpixelText || !pipeline)
                 pipeline = run.opaque ? (run.hasClips ? m_opaquePipeline : m_opaqueNoClipPipeline)
