@@ -45,6 +45,8 @@
 #include <QtGui/qguiapplication.h>
 #include <QtGui/qoffscreensurface.h>
 #include <QtQml/qqmlengine.h>
+#include <QtQuick/qquickwindow.h>
+#include <QtQuick/private/qsgdistancefieldglyphnode_p_p.h>
 #include <QtQuick/private/qsgrhisupport_p.h>
 #include <rhi/qrhi_platform.h>
 #if QT_CONFIG(vulkan) && __has_include(<vulkan/vulkan.h>)
@@ -130,7 +132,9 @@ enum class GlesShader {
     Vertex, BasicVertex, Clip, NoClip, SingleClip, SingleNoClip, Compact, CompactAlpha, CompactVertex
 };
 
-#if defined(Q_OS_ANDROID)
+#if !defined(Q_OS_ANDROID)
+QShader loadGlesShader(GlesShader) { return {}; }
+#else
 constexpr char glesVertexPack[] =
     "AAAUFXicrVjri9tGEJ88WopSSkhL6MeBQpDuHFW25ZyD8RHaEBpKW5PXV6OT1pdNJK26kmydm/vL+se17EPS2tbZl4fAoF3N"
     "4ze/md2dNQBYoJ4bAHAfOBAIgQGHCJ5DChEQqADgnhD5Tz/Q8XwNAN/AEuZQwhIAbgLArX0K96VwDhEsYAYBcAgggVyrfrVP"
@@ -156,23 +160,24 @@ constexpr char glesVertexPack[] =
     "+peW+G/mtjh1zf9A/gd5OJ+0";
 
 constexpr char glesBasicVertexPack[] =
-    "AAAO53icrVdta9xGEB47LhS5lBCK6ceBQpAcIe7OdggcF0IaQv2hxdixvx6ytLY3kbRitdLJF/z/+q9a9kWrPd3l3DQRHGh3"
-    "55mXZ2ZHcwDggX52AOAAOBBIgAGHFE6hgBQItADwTIr8Yx7Y8PwAAD9CA3OooQGAXQB4sg3wixKuIAECBRA4AwaVBElftgEP"
-    "FDCBDCiUa07uPm4zhxgEEOBAIYbMAPe2AX82NhlkihyAvccIkXw+hSugQGABl3ANNdwYkvQewB8DzK7ysQQODD6qTAigwKAA"
-    "gH0j88aRf9q9PIMSKLRAIIMLoLAEYtS9USa3PE8UpaViI4dzJ/8yG74Jz9sE/RUqEIbMLwH3NwEPVIQMxBdhP21z+bFHUn+o"
-    "stavocuZWe8A7Lzsz/b//q0hvKKswKPxCEnleZXgdSLwjNPc++whIjYkOUZOEjHtl3VzbjdqWghMWMa4s65ELMhpkZLW2fxE"
-    "i/RDt3OTsVjg0lFKWsHjqfcwtV78xVJyITUZV/JYHGN7w3ju6mBlnFBx73qT0XJonDMmzJ5j4YqSxeV1feMaKDn7SBJBWWGd"
-    "m2BJW5Jd0CXR8Lqg0g2Lx4aSxdTzsvie1cK/pkVKi1uc4XgUYCd8R2/vSqyrOC8zwifvsOQ0PycJ42k13QAdb4EqgrdgJ1uw"
-    "kgoL7bAZS2IZM85wFCAtDGtKzPC2LnkUIKuFZqiZ180mmbGVOcJmXiWkIGes2iQ5CfAmkwmthbbezJ1Mrssfr8vnsSCcxtkm"
-    "8ZEjrgqumZuy9aiKQAd7xioqEb5SSaXxsCtqTlMSmFrhRNS8QAX1aSF8X8nic5ycnNQBHnbyIcpTffj6Nb6qg2DqPXievGOY"
-    "sTiVL461zoDaKWMe5zjTJ9PB/nwsWaj1to4hTlNOqgpnw2gUIOxwgVGleOhIwxkK0pLsPRHJne8UZ2jVvjDxTkIcBfI3vL84"
-    "Uwt/FHVnhicb5Fsqqg/svby6/iPmpIFAk/8VKOvkuHMyCG2MUeu83zvvy3U79mwRhDo6nTjVJWTitOU/Y8Fp669fs86vlcwM"
-    "ykfq8hVjW6Lkm3gJQvxa3AZmvkXL5LtoOeq1aHpt11ccq7f/fztOvvl2qL1q9W643Xc9ouPVy6FNa9UTnHXiK7fDxuyv1dWq"
-    "LaNmw63QfkZtYIQqWd7mbTksXMbE9+o4fWD/hVMT71qUzjepD1I5rQeOooyTT7/Ldq39Tgb3SAtcFoznx+0rPzFYRlPMY1r4"
-    "qyFymquvinV6OC10JFhJfaZadomzvm0rwWAjTWU0nIL6yq6MDp3zQdn1aiSrVeSMLnZIkXuaOqNJpbQnzg4uCeMF4botT3w1"
-    "Mfm32fyKcEHa03fyizQOQlw/eI7jwG3v3ZdbctYbP0S/itRIhoe6B5SRHBaj9h5foG+sH6LZXcpWOopGIY6jkVU/rxucYU5b"
-    "v4z0aBm1sni7xXIRmjgswvFGThZ+t1ZAu1hYeTtIKEYHA2I/N6i0rcypugdoQ5Qson46lF94O81I0ZJV0VJpWMqIpX19cJvN"
-    "u1shjzt5J9FHCuZM0WY2wdlK6RthNVxEdu598OQflT1Z5+4fgn8BaeBFQw==";
+    "AAAPn3icrVffb9s2EGazbhjcYiiKIdgjiwGFnHlC7CRFgaBFsRXF8tAhaJq8GopMJ2xlSaAkx/Gwv337jqQoWlKdda0AORR5"
+    "3/34eEdeGGMDZp57eHeZYoLFLMPfGTthKX4FW2HlMYn8Yx/W83yH93u2ZFNW4ZexHbzfbAP8qIULWBOwI9gprBYEIl+2AXc1"
+    "MGYJkyzvOLlzt80Fi1gJiIKCCGoM8P424A/WZgZxIgfidxFiIDksSLhYWsi32yC0BY/YBQCC3bBzdgku55ZXM8fYHy3Mjg4r"
+    "h08Z+6A3r4RsBpOMPbAyrzz5R/XgMUAStAmEdIbRGiOj7pU2ueWhLdrVNiXIfOelDG1gYMMb9EF/gkhp+f8U8EEfcFdHmAH4"
+    "KdjDbS7f9RD1e4x2rfmm5773jffes2bt4dufl0IVMkv5wXifi2IwKEpVxSU/VXIx+GvA8SxFfMiViMvj5rNavnMTlUxLHmdJ"
+    "przvooxKcZLOxMqb/CjT2ft6Zp5kUcnXnlKxKlV0PPj72HnxZzYTZ6TJurKIykO+mmdq4evI8iiW5a3vTSLztnGVZaWd8yxc"
+    "SHFzflnNfQO5yj4gOrDinJvwXK5EcibXwsCrVJIbDs+XGGA+iW6zqgwuEalMr/gLPt4f8lr4Wl5d57wqokWeCDV5DUtyASIz"
+    "NSuOe6DjLVBN8BbsZAuWqHDQGptkcUQxAwyXZWpZ02KWt67kwZBjxjC0nFbLPpmxkzmATBGLVJxmRZ8kfJ4ntKEQ19aXU28n"
+    "u/KHXXlsoFAySvrE9z1xnXBQb9K2K3vUlc0jmABfUkdriEEgkhCBNi/J0VFdAErOxNDmlRJlpVKuoQGWg0DL8qd8cnRUDfle"
+    "LT/itGoWX77kz6vhEAk3GFA9cmT7jAaetdqAnskjFS3gvGylvp6fjomxykybGKLZTImiwHwrGg0Y1bihVaV5qAkGqBQoiTei"
+    "jK8DL5FHTu0vNt7JCNTT26516KCPYD+s1yxPLsjfZFm8z95QmQd3mCMDQ0P+Z6Cck+PaSfzUMYYrb3zrjdddO27tBgp0dGbj"
+    "9IlCG2csv42wz6ugW5K1Xxs700of0hVoxrZEqfp4gU+fi+th5ku0TL6KloNGi6HX3RCaYz36/9Vx9MXVoeeKzdrwT+puRIeb"
+    "xWFMG9UT6LHiG9XhYg46ebVpy6rpqQrjZ7gaWqGC0tuO1u3ExW3xtU6cJrD/wqmNtxOld381QWqnTXOSoiH4+Dsd7cbvuFVH"
+    "RuA8xeV4uHoexBabyRlKTKbBZog4NfQN5JxudxY1CU7SrOkjO8e8O7a14LCXpjxsd0xNZhdWh9nzVto1aojVIvTaHNfQ0Jyh"
+    "zmrSW9oQ55ocRJcKZY7lSaC7q+AqmV4IhXw+eU030hgp0114inn/eK9veeKsMb7HA+Sc7kn2zBmQh9RYhqtb1ENgre9xO7um"
+    "oxR3w4iPcUHU6tFlQOsCaZCHpg0FHGlQf6xvRjYOh/C8oS4kqL810H3cOHnXdGhGW81k02Pobdvoac0ZYAyhHwybTpJueNf5"
+    "kCikwrXWsKaIyb5ZAK11VdByLe9t9IGGeR237WMw7ae+FdbNRbjRI9tehrycemrknAeBi8j1Jk/QOVVDLeGBQ7q9f3UfuoLo"
+    "nw0qIP+/kn8BT6R3Sw==";
 
 constexpr char glesClipPack[] =
     "AAAPeXicnVdbb9s2FGa2FitcoCiGoc8sBgTSani62ElcL8Ha9GEF+hBgj0VgMBLlCJUlQxcn7uAf11/WnUPqQt1sqAQUmIff"
@@ -220,13 +225,11 @@ constexpr char glesSingleClipPack[] =
     "VX2jinRjyHAh4b86vI/0P1i/AFLK9b0=";
 
 constexpr char glesSingleNoClipPack[] =
-    "AAAEx3iclZNNa9wwEIZn05QGH0oJpeeBQrDLHvazDZjNJb3kFsixBKN45Y1AloxkmS0lfzJ/qB3J3o8kzpYIRmiH552PFy8A"
-    "RABwTPGe4jM0kEEJDGrgYEDQS1L+1DN/uwM952MQ5qAJ1yRsS8IhyUmQOLoBjijeHYLbwSx14KAorqmL9SKKwSHhl24wSbtU"
-    "cEXiJcnX3U5Hh6SDABW0DYMVXL5lt+dlPgU/13Q7KsDD6HEn/tDDn/yv6GuNKAbfu7ff7/Frw40VWuF0PEJuo8rwXITEvVjd"
-    "V1hIzer0RVooSkaS/dauju+EWgq1wgX+SNApUWhTdpxlZSW5mfzEmq9rZ7j9dX67U0qds9pXXeAoQcpgw/MZFoatLrXUJu0B"
-    "ZwkNxWoaAR2NgU1WspobwWQfPdrRoXST5a8VniYdNSHKNX3IeINMCbE5V/xa2z5w8mLIXIrqSi35mrYPk7TW3EhdxwGx9Bq2"
-    "7V2TRH8ipGM4maY25sVbE0e3Q0+l0QNV02KJJRMq3qhC/Ww2TcMvUWAc71zCM5zM5y7BBbnjkoC0Mn9IReNvXfKph3Bzafkz"
-    "NoxdMcNKkux3uLjAc2pwhuO5S7d4WC3g2Tj08B4/7bvnSQCHGz7Bb31DbT8U0oZ9yQ7///Nu7H/6/wAgtjCz";
+    "AAACw3ichVJra8IwFL3uwaQfxtgvuLAvzRDpdC9w/aT/YoikmtZAbEqaFofst2+3MbqHnbtw03JyzrknJAAQAMAZ9Qn1JdQw"
+    "gwI4SMjB+p3zD1/QUl0nqWjdWpweI3eoryEFQxMyGIMGRW38HDgm/W1zRfEErGmtyEBASVjoxRct/O5/pn8Nou48+v/ms7mp"
+    "hSmlznF4F6Eog8KIuXTAUmbLAlOluR0dwDInMFD8TVc2TGS+kHmGMT4xrHKZarPyvJKvCiXMYIJWrG1lRPn6PB3thErPuW1M"
+    "Y4wYEoK1mN9jang21kqbNuIDo0zcUoItuZ4V3KU5pA6ZZw2IVdUUuNZygSvihyzYBEi1n0X8xi/0fn2TJT3kSbkHOGMjJ5Ep"
+    "foH4glE/Ym7jp99tvDtzuD97NO25KOT07p5qk+X7HX0Cl5WnIg==";
 
 constexpr char glesCompactPack[] =
     "AAA4KHjarTtrb+vGsZv2tgn8ISj6+rxBgQPSphiSEkUpOjppkt72pChQo2k/BQcGLVL2whJJ82GRbvzb78XM7pK7JCXbpxWQE+7uzOzsvHdIE0LOCCH/"
@@ -297,11 +300,14 @@ constexpr char glesCompactVertexPack[] =
     "hix3kWhJ7xfCadWAfQK3vJsXK5wa/x6jbdzCM/S9nSg0FyTdOY1UO7UsztlePipnv85X5d5BrNsBOHAh4aWtTwkKlXndrl1T"
     "Tked0XVRbtp+NNc7NZUpm02DudW4qfrQ3O5IVGmtVttnQ+tKpzfp4qYg6TIIP75NM5EMy4tGTalKZ/9AOFBc3et0Mw5s+qYA"
     "6Ld1LVlf6ZpxuWn119KMQUXE2dpr/m+oy1rTfJWct+04r2rj18r4WnStodfxfNZoqXbpcqL+Kam7Sfsv1b+q+qzP";
-#endif
+
+QByteArray decodeShaderPack(QByteArrayView base64)
+{
+    return QByteArray::fromBase64(QByteArray::fromRawData(base64.data(), base64.size()));
+}
 
 QShader loadGlesShader(GlesShader shader)
 {
-#if defined(Q_OS_ANDROID)
     static constexpr auto packs = std::to_array<QByteArrayView>({
         glesVertexPack, glesBasicVertexPack, glesClipPack, glesNoClipPack,
         glesSingleClipPack, glesSingleNoClipPack, glesCompactPack, glesCompactPack,
@@ -313,7 +319,7 @@ QShader loadGlesShader(GlesShader shader)
     QShader &cached = cache[index];
     if (cached.isValid())
         return cached;
-    auto result = QShader::fromSerialized(QByteArray::fromBase64(packs[index].toByteArray()));
+    auto result = QShader::fromSerialized(decodeShaderPack(packs[index]));
     if (shader == GlesShader::CompactAlpha) {
         const QShaderKey key(QShader::GlslShader, QShaderVersion(310, QShaderVersion::GlslEs));
         auto code = result.shader(key);
@@ -330,13 +336,8 @@ QShader loadGlesShader(GlesShader shader)
     }
     cached = std::move(result);
     return cached;
-#else
-    Q_UNUSED(shader);
-    return {};
-#endif
 }
 
-#if defined(Q_OS_ANDROID)
 constexpr char vulkanVertexBase64[] =
     "AAAhSHjafVlrjFXVFV57nXvvADPMDAyP4TXIa2BgoBSBolSFgghC5d1iMZoCsSLh6SOACPgYhJiQCiZNmzRibYTa2lbbgCQFCZXQ0iJpaqJtTIz8aQX+"
     "aHmIrU759vr23OXhtpOQe/a3vvXYa6+9zj6bTIdUiQQRqZLHM4l/3UQjUi2l+HvHnIVzxjz08Iox4yeMhbxWjAhZndTG54KIrP7uyjV4VhEpXdM7GUTO"
@@ -441,9 +442,9 @@ constexpr char vulkanFragmentBase64[] =
     "nOW6B4qb3ImQ498m9AgUZ7megeIm1wty/NuE3oHiLHdSoLjdcfQJ1HfxQ3QK3e6yTg6Uzr9N6BsUvTfi3yacEijdfpvQL4h+myA0/m1C/0Dpdmc1IFB7"
     "/Qk7NVA8nfw9LdC14cfuEAcG0R2iyModmPDzHdgYutc7PVAZWffxuGvj7/E/QN/5HxQov8jL9/9X0Pc4hSbf48xLuMT/AIFN/Y4=";
 
-QByteArray decodeVulkanSpirv(const char *base64, QByteArrayView sha)
+QByteArray decodeVulkanSpirv(QByteArrayView base64, QByteArrayView sha)
 {
-    const QByteArray spirv = qUncompress(QByteArray::fromBase64(base64));
+    const QByteArray spirv = qUncompress(decodeShaderPack(base64));
     return QCryptographicHash::hash(spirv, QCryptographicHash::Sha256).toHex() == sha
             ? spirv : QByteArray();
 }
@@ -469,9 +470,17 @@ QShader optimizedVulkanShader(QShader shader, bool vertex)
     shader.setShader(key, code);
     return shader;
 }
-#endif
 
-#if defined(Q_OS_ANDROID)
+static bool isDistanceFieldText(const QSGMaterial *material)
+{
+    if (!material)
+        return false;
+    const auto &type = typeid(*material);
+    return type == typeid(QSGDistanceFieldTextMaterial)
+            || type == typeid(QSGDistanceFieldOutlineTextMaterial)
+            || type == typeid(QSGDistanceFieldShiftedStyleTextMaterial);
+}
+
 struct QuadBlock {
     static constexpr quint32 Size = 32;
     static constexpr size_t MinQuads = 2 * Size;
@@ -502,6 +511,26 @@ struct QuadBlock {
         right = std::max(right, x + std::max(0.f, rect[2]) + pad);
         bottom = std::max(bottom, y + std::max(0.f, rect[3]) + pad);
         return true;
+    }
+
+    bool includeGlyphs(const NodeStateRecord &state, const QSGGeometry *g, quint32 count, quint32 capacity)
+    {
+        using Point = QSGGeometry::TexturedPoint2D;
+        if (!g || !count || quint32(g->vertexCount()) != count || count * sizeof(Point) != capacity
+                || g->sizeOfVertex() != sizeof(Point)
+                || g->attributes() != QSGGeometry::defaultAttributes_TexturedPoint2D().attributes)
+            return false;
+        float x1 = Limit, y1 = Limit, x2 = -Limit, y2 = -Limit;
+        for (const auto &p : std::span(g->vertexDataAsTexturedPoint2D(), count)) {
+            if (!(std::abs(p.x) <= MaxCoordinate && std::abs(p.y) <= MaxCoordinate))
+                return false;
+            x1 = std::min(x1, p.x);
+            y1 = std::min(y1, p.y);
+            x2 = std::max(x2, p.x);
+            y2 = std::max(y2, p.y);
+        }
+        const float rect[] = { x1, y1, x2 - x1, y2 - y1 };
+        return include(state.rootIndex, state.xform, rect);
     }
 
     bool include(const ClipRecord &c)
@@ -678,19 +707,18 @@ struct GlesVertexRecords : RendererData {
         opaqueIsBasic = !basicProgramsFailed;
         bool basic = opaqueIsBasic;
         bool compact = !compactProgramsFailed;
-        bool single = true;
+        bool singleTexture = !order.empty();
         for (const quint32 index : order) {
             if (!basic && !compact)
                 break;
             const quint32 kindTex = prims[index].kindTex;
             const auto kind = MaterialKind(kindTex & 0xffu);
             using enum MaterialKind;
+            const unsigned slot = (kindTex >> 8) & 0xfu;
+            singleTexture &= kind == Texture && slot == 0;
             if (kind == FlatColor || kind == Slow)
                 continue;
-            const unsigned slot = (kindTex >> 8) & 0xfu;
-            if (kind == Texture) {
-                single &= slot == 0;
-            } else {
+            if (kind != Texture) {
                 basic = false;
                 opaqueIsBasic &= !opaque[index];
                 if (kind == RoundedRect)
@@ -701,7 +729,7 @@ struct GlesVertexRecords : RendererData {
             compact &= slot < shaderTextureCount;
         }
         sceneIsBasic = basic;
-        usesOnlyFirstSampler = basic && single;
+        usesOnlyFirstSampler = basic && singleTexture;
         sceneIsCompact = !basic && compact;
     }
 };
@@ -1002,9 +1030,16 @@ bool supportsGles31(QRhi *rhi)
 }
 #endif
 
-bool usesGlesRecords(const QRhi *rhi)
+bool usesGlesOrderBuffer(const QRhiBuffer *buffer)
+{
+    return buffer && buffer->usage().testFlag(QRhiBuffer::VertexBuffer);
+}
+
+bool usesGlesRecords(const QRhi *rhi, [[maybe_unused]] const QRhiBuffer *order = nullptr)
 {
 #if defined(Q_OS_ANDROID)
+    if (order)
+        return usesGlesOrderBuffer(order);
     return rhi->backend() == QRhi::OpenGLES2
             && (rhi->resourceLimit(QRhi::MaxVertexStorageBuffers) < quadVertexStorageBlocks
                 || rhi->resourceLimit(QRhi::MaxCombinedStorageBuffers) < quadCombinedStorageBlocks
@@ -1056,18 +1091,32 @@ struct StartupProgram
                 && supportsGles31(rhi);
     }
 
-    void compileGles(QOffscreenSurface *surface, const QSurfaceFormat &format)
+    void compileGles(QOffscreenSurface *surface, const QSurfaceFormat &format,
+                     const std::atomic_bool *quickItemSeen, QThread *extra)
     {
+        if (QThread::currentThread()->isInterruptionRequested())
+            return;
         QRhiGles2InitParams params;
         params.fallbackSurface = surface;
         params.format = format;
         const std::unique_ptr<QRhi> rhi(QRhi::create(QRhi::OpenGLES2, &params, QRhi::EnablePipelineCacheDataSave));
-        if (!compatibleGles(rhi.get()) || !Renderer::isSupported(rhi.get(), QSGRendererInterface::RenderMode2D))
+        if (!compatibleGles(rhi.get()) || !Renderer::isSupported(rhi.get(), QSGRendererInterface::RenderMode2D)
+                || QThread::currentThread()->isInterruptionRequested())
             return;
+        const bool compact = !quickItemSeen;
+        const bool launchExtra = extra && quickItemSeen && !quickItemSeen->load(std::memory_order_relaxed);
+        if (launchExtra) {
+            extra->start(QThread::LowPriority);
+            if (QThread::currentThread()->isInterruptionRequested())
+                extra->requestInterruption();
+        }
         red = rhi->isFeatureSupported(QRhi::RedOrAlpha8IsRed);
-        const auto vs = loadGlesShader(GlesShader::CompactVertex);
-        const auto fs = loadGlesShader(red ? GlesShader::Compact : GlesShader::CompactAlpha);
+        const auto vs = loadGlesShader(compact ? GlesShader::CompactVertex : GlesShader::BasicVertex);
+        const auto fs = loadGlesShader(!compact ? GlesShader::NoClip
+                                               : red ? GlesShader::Compact : GlesShader::CompactAlpha);
         compile(rhi.get(), vs, fs);
+        if (launchExtra)
+            extra->wait();
     }
 #endif
 
@@ -1077,7 +1126,7 @@ struct StartupProgram
         QVulkanInstance instance;
         instance.setFlags(QVulkanInstance::NoDebugOutputRedirect);
         instance.setExtensions(QRhiVulkanInitParams::preferredInstanceExtensions());
-        if (!instance.create())
+        if (!instance.create() || QThread::currentThread()->isInterruptionRequested())
             return;
         QRhiVulkanInitParams params;
         params.inst = &instance;
@@ -1135,17 +1184,11 @@ struct StartupProgram
         setPipelineShaders(pipeline.get(), vs, fs);
         pipeline->setShaderResourceBindings(srb.get());
         pipeline->setRenderPassDescriptor(pass.get());
-        if (!pipeline->create())
+        if (QThread::currentThread()->isInterruptionRequested() || !pipeline->create())
             return;
-        if (!vk) {
-            const auto basicVertex = loadGlesShader(GlesShader::BasicVertex);
-            const auto basicFragment = loadGlesShader(GlesShader::NoClip);
-            if (basicVertex.isValid() && basicFragment.isValid()) {
-                setPipelineShaders(pipeline.get(), basicVertex, basicFragment);
-                pipeline->create();
-            }
-        }
         binary = rhi->pipelineCacheData();
+        if (!binary.isEmpty())
+            readyFor.store(rhi->backend(), std::memory_order_release);
     }
 
     void seed(QRhi *rhi, QRhiResourceUpdateBatch *rub)
@@ -1183,6 +1226,8 @@ struct StartupProgram
 
 Q_APPLICATION_STATIC(std::shared_ptr<StartupProgram>, startupProgram,
                      std::make_shared<StartupProgram>())
+Q_APPLICATION_STATIC(std::shared_ptr<StartupProgram>, compactProgram,
+                     std::make_shared<StartupProgram>())
 
 class GpuStartup final : public QObject
 {
@@ -1191,49 +1236,75 @@ public:
     {
         app->installEventFilter(this);
         QMetaObject::invokeMethod(this, [this] {
-            if (!worker) {
-                parent()->removeEventFilter(this);
-                deleteLater();
-            }
+            if (waitingForEngine)
+                retire();
         }, Qt::QueuedConnection);
     }
 
-    ~GpuStartup() override
-    {
-        if (worker)
-            worker->wait();
-    }
+    ~GpuStartup() override { stop(); }
 
 private:
+    void retire()
+    {
+        parent()->removeEventFilter(this);
+        deleteLater();
+    }
+
+    void cancel() const
+    {
+        if (worker)
+            worker->requestInterruption();
+        if (extra)
+            extra->requestInterruption();
+    }
+
+    void stop()
+    {
+        cancel();
+        if (worker)
+            worker->wait();
+        surface.reset();
+        extraSurface.reset();
+    }
+
     bool eventFilter(QObject *obj, QEvent *event) override
     {
-        if (event->type() != QEvent::ChildAdded || !qobject_cast<QQmlEngine *>(obj))
-            return false;
-        parent()->removeEventFilter(this);
+        if (event->type() == QEvent::Show && worker && qobject_cast<QQuickWindow *>(obj)) {
+            parent()->removeEventFilter(this);
+            cancel();
+        } else if (event->type() == QEvent::ChildAdded) {
+            if (waitingForEngine && qobject_cast<QQmlEngine *>(obj)) {
+                waitingForEngine = false;
+                start();
+                if (!worker)
+                    retire();
+            } else if (extra && obj->isQuickItemType()) {
+                quickItemSeen.store(true, std::memory_order_relaxed);
+            }
+        }
+        return false;
+    }
+
+    void start()
+    {
         if (!qobject_cast<QGuiApplication *>(parent()) || QCoreApplication::startingUp()
                 || qgetenv("QSG_RENDERER") != "gpu"
                 || !qEnvironmentVariableIsEmpty("QSG_NO_DEPTH_BUFFER"))
-            return false;
+            return;
 
         const auto backend = QSGRhiSupport::instance_internal()->rhiBackend();
         const bool vk = backend == QRhi::Vulkan;
         if (!vk && backend != QRhi::OpenGLES2)
-            return false;
+            return;
         const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
         const auto cachePath = cacheDir + QStringLiteral("/qtpipelinecache-")
                 + QSysInfo::buildAbi() + (vk ? QStringLiteral("/qqpc_vulkan") : QStringLiteral("/qqpc_opengl"));
         if (!cacheDir.isEmpty() && QFileInfo(cachePath).size() > 0)
-            return false;
+            return;
 
         if (vk) {
 #if QT_CONFIG(vulkan) && __has_include(<vulkan/vulkan.h>)
-            worker.reset(QThread::create([program = *startupProgram] {
-                program->compileVulkan();
-                if (!program->binary.isEmpty())
-                    program->readyFor.store(QRhi::Vulkan, std::memory_order_release);
-            }));
-#else
-            return false;
+            worker.reset(QThread::create(&StartupProgram::compileVulkan, *startupProgram));
 #endif
         } else {
 #if QT_CONFIG(opengl)
@@ -1243,30 +1314,26 @@ private:
             qCDebug(lcGpuRenderer, "Starting GLES startup program");
             surface.reset(QRhiGles2InitParams::newFallbackSurface(format));
             if (!surface || !surface->isValid())
-                return false;
-
-            worker.reset(QThread::create([program = *startupProgram, format = surface->format(),
-                                          fallback = surface.get()] {
-                program->compileGles(fallback, format);
-                if (!program->binary.isEmpty())
-                    program->readyFor.store(QRhi::OpenGLES2, std::memory_order_release);
-                qCDebug(lcGpuRenderer, "Finished GLES startup program");
-            }));
-#else
-            return false;
+                return;
+            extraSurface.reset(QRhiGles2InitParams::newFallbackSurface(format));
+            if (extraSurface && extraSurface->isValid())
+                extra.reset(QThread::create(&StartupProgram::compileGles, *compactProgram,
+                                            extraSurface.get(), extraSurface->format(), nullptr, nullptr));
+            worker.reset(QThread::create(&StartupProgram::compileGles, *startupProgram,
+                                         surface.get(), surface->format(), &quickItemSeen, extra.get()));
 #endif
         }
-        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
-            worker->wait();
-            surface.reset();
-        });
-        connect(worker.get(), &QThread::finished, this, &QObject::deleteLater);
-        worker->start();
-        return false;
+        if (worker) {
+            connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, &GpuStartup::stop);
+            connect(worker.get(), &QThread::finished, this, &QObject::deleteLater);
+            worker->start();
+        }
     }
 
-    std::unique_ptr<QOffscreenSurface> surface;
-    std::unique_ptr<QThread> worker;
+    bool waitingForEngine = true;
+    std::atomic_bool quickItemSeen = false;
+    std::unique_ptr<QOffscreenSurface> surface, extraSurface;
+    std::unique_ptr<QThread> worker, extra;
 };
 
 void watchGpuStartup()
@@ -1299,11 +1366,6 @@ QRhiGraphicsPipeline *createGlesQuad(const DeferredPipelineBuilder &builder,
     using PS = QRhiGraphicsPipeline;
     return builder.create(vertex, fragment(), glesQuadLayout(), PS::TriangleStrip, index % 2 == 0,
                           false, scissor ? PS::UsesScissor : PS::Flags{}, PS::LessOrEqual);
-}
-
-bool usesGlesOrderBuffer(const QRhiBuffer *buffer)
-{
-    return buffer && buffer->usage().testFlag(QRhiBuffer::VertexBuffer);
 }
 
 bool patchPlainRect(const QSGGeometryNode &node, PrimRecord &prim, DirtyRange &dirty, quint32 index)
@@ -1805,11 +1867,15 @@ static bool isInternalRect(const QSGNode &node)
             && typeid(node) == typeid(QSGDefaultInternalRectangleNode);
 }
 
-static bool requiresMaterialShader(const QSGGeometryNode &node)
+static bool requiresMaterialShader(const QSGGeometryNode &node, [[maybe_unused]] bool gles)
 {
     const auto *material = node.activeMaterial();
     if (!material)
         return false;
+#if defined(Q_OS_ANDROID)
+    if (gles && node.flags().testFlag(QSGNode::IsVisitableNode) && isDistanceFieldText(material))
+        return true;
+#endif
     if (typeid(*material) == typeid(QSGFlatColorMaterial)) {
         const auto &color = static_cast<const QSGFlatColorMaterial *>(material)->color();
         return color.spec() == QColor::ExtendedRgb || color.rgba64() != QRgba64::fromArgb32(color.rgba());
@@ -2156,10 +2222,11 @@ static bool writeSlowIndices(const QSGGeometry &g, const QRhi *rhi, auto &draw,
                              std::vector<quint8> &data, quint32 &offset,
                              DirtyRange *dirty = nullptr, quint32 capacity = 0)
 {
+    using Triangle = quint32[3];
     const bool fan = g.drawingMode() == QSGGeometry::DrawTriangleFan
             && !rhi->isFeatureSupported(QRhi::TriangleFanTopology);
     const int count = g.indexCount() ? g.indexCount() : g.vertexCount();
-    if (fan && (count < 3 || quint32(count - 2) > std::numeric_limits<quint32>::max() / 12)) {
+    if (fan && (count < 3 || quint32(count - 2) > std::numeric_limits<quint32>::max() / sizeof(Triangle))) {
         draw.vertexCount = draw.indexCount = 0;
         return true;
     }
@@ -2188,16 +2255,10 @@ static bool writeSlowIndices(const QSGGeometry &g, const QRhi *rhi, auto &draw,
     if (fan) {
         const auto expand = [&](auto indices) {
             const quint32 center = indices[0];
-            quint32 previous = indices[1];
-            const auto write = [&dst](quint32 value) {
-                memcpy(dst, &value, sizeof(value));
-                dst += sizeof(value);
-            };
             for (int i = 2; i < count; ++i) {
-                write(center);
-                write(previous);
-                previous = indices[i];
-                write(previous);
+                const Triangle triangle{center, indices[i - 1], indices[i]};
+                memcpy(dst, triangle, sizeof(triangle));
+                dst += sizeof(triangle);
             }
         };
         if (!g.indexCount())
@@ -3259,7 +3320,7 @@ bool Renderer::resolveClip(size_t i, const QRect &deviceRect, const QMatrix4x4 &
         return true;
     }
     if (!m_runClipsStale && m_resolvedClipDeviceRects[i].isEmpty() != devRect.isEmpty()
-            && usesGlesRecords(m_rhi))
+            && usesGlesRecords(m_rhi, m_orderBuf))
         m_runClipsStale = true;
     m_resolvedClipDeviceRects[i] = devRect;
 
@@ -3301,7 +3362,7 @@ bool Renderer::resolvePatchedClips(bool rootsChanged)
 #if defined(Q_OS_ANDROID)
     std::span<const QuadBlock> groups;
     if (m_anyClipPatched && !m_slowElems.empty())
-        rendererData(this, usesGlesRecords(m_rhi)).blocks.clear();
+        rendererData(this, usesGlesRecords(m_rhi, m_orderBuf)).blocks.clear();
     if (m_clips.size() >= 4 * QuadBlock::Size && !m_slowElems.empty() && m_rhi->backend() == QRhi::Vulkan) {
         auto &blocks = deferredQuadPipelines[this].clipBlocks;
         if (full || m_anyClipPatched) {
@@ -3660,6 +3721,7 @@ void Renderer::assignIncrementalZ()
 
 void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResourceUpdateBatch *rub)
 {
+    const bool gles = usesGlesRecords(m_rhi, m_orderBuf);
     QVarLengthArray<BuiltPrim, 16> built;
     QVarLengthArray<quint32, shaderTextureCount> pendingTextures;
     constexpr quint32 maxDepthSlots = 1u << (std::numeric_limits<float>::digits - 1);
@@ -3786,7 +3848,7 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
 
             built.clear();
             const QMatrix4x4 abs = m_roots[ctx.rootSlot].abs * ctx.local;
-            if (forceSlow || requiresMaterialShader(*gn) || !buildPrimsForNode(gn, abs, rub, &built)) {
+            if (forceSlow || requiresMaterialShader(*gn, gles) || !buildPrimsForNode(gn, abs, rub, &built)) {
                 if (m_structuralWalk) {
                     m_structuralAbort = true;
                     return;
@@ -3888,9 +3950,13 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
             return true;
         });
         if (std::cmp_less_equal(pendingTextures.size(), shaderTextureCount)) {
-            for (quint32 p : pendingTextures)
-                assignIncrementalTextureSlot(p);
-            if (std::ranges::none_of(pendingTextures, [this](quint32 p) { return m_primSet[p] == AnySet; }))
+            auto it = pendingTextures.cbegin();
+            for (; it != pendingTextures.cend(); ++it) {
+                assignIncrementalTextureSlot(*it);
+                if (m_primSet[*it] == AnySet)
+                    break;
+            }
+            if (it == pendingTextures.cend())
                 return;
         }
         QHash<const void *, const TexRef *> fresh;
@@ -4090,7 +4156,7 @@ void Renderer::buildDrawList()
 
 void Renderer::classifyRunClips()
 {
-    auto *gles = usesGlesRecords(m_rhi) ? &glesRecords[this] : nullptr;
+    auto *gles = usesGlesRecords(m_rhi, m_orderBuf) ? &glesRecords[this] : nullptr;
     const bool deferBuiltin = !gles && canDeferQuadPipelines(m_rhi);
 #if defined(Q_OS_WIN)
     auto &fragmentClips = deferredQuadPipelines[this].fragmentClips;
@@ -4229,6 +4295,12 @@ void Renderer::classifyRunClips()
         records.resolved = false;
         records.requiredPipelines = quadRequired;
         records.classifyMaterials(m_order, m_prims, m_primIsOpaque);
+#if defined(Q_OS_ANDROID)
+        if (quadRequired && records.usesOnlyFirstSampler && std::ranges::any_of(m_slowElems, [](const SlowElement &e) {
+                return e.node && isDistanceFieldText(e.node->activeMaterial());
+            }))
+            records.usesOnlyFirstSampler = false;
+#endif
         const bool compactClip = records.sceneIsCompact && (quadRequired & 3u);
         records.usesScissor = (records.sceneIsBasic || compactClip)
                 && mapsAabbToAabb(projectionMatrixWithNativeNDC(0));
@@ -4682,9 +4754,9 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     if (!g || (!g->vertexCount() && m_primSlow[first] == SlowNone))
         return false;
     const quint32 oldKindTex = m_prims[first].kindTex;
-    if (span.primCount == 1 && (oldKindTex & 0xffu) == quint32(MaterialKind::FlatColor)
-            && !m_primIsCore[first] && m_primSlow[first] == SlowNone
-            && m_arenaRefs[first].topology == ArenaTopology::None
+    const bool flatQuad = span.primCount == 1 && (oldKindTex & 0xffu) == quint32(MaterialKind::FlatColor)
+            && m_primSlow[first] == SlowNone && m_arenaRefs[first].topology == ArenaTopology::None;
+    if (flatQuad && !m_primIsCore[first]
             && patchPlainRect(*gn, m_prims[first], m_dirtyPrims, first)) {
         if (oldKindTex != m_prims[first].kindTex && state.opacity > 0.999f) {
             m_primIsOpaque[first] = bool(m_prims[first].kindTex & BaseOpaqueBit);
@@ -4710,9 +4782,7 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
             if (buildPrimsForNode(gn, abs, rub, &quads) && !quads.isEmpty())
                 return false;
         }
-        if (!slowTopology(g->drawingMode(), m_rhi))
-            return false;
-        if (slowShaderFor(e.node->activeMaterial()) != e.shader)
+        if (!slowTopology(g->drawingMode(), m_rhi) || slowShaderFor(e.node->activeMaterial()) != e.shader)
             return false;
         if (state.clipIndex != ClipNone) {
             const size_t index = m_primSlow[first];
@@ -4752,7 +4822,7 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     });
 
     QVarLengthArray<BuiltPrim, 16> built;
-    if (requiresMaterialShader(*gn) || !buildPrimsForNode(gn, abs, rub, &built))
+    if (requiresMaterialShader(*gn, usesGlesRecords(m_rhi, m_orderBuf)) || !buildPrimsForNode(gn, abs, rub, &built))
         return false;
     if (quint32(built.size()) > span.capacity) {
         m_slackNodes.insert(gn);
@@ -4761,8 +4831,6 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
         return false;
     }
 
-    const bool flatQuad = span.primCount == 1 && m_arenaRefs[first].topology == ArenaTopology::None
-            && (oldKindTex & 0xffu) == quint32(MaterialKind::FlatColor);
     float inherited = state.opacity;
     if (flatQuad && !(oldKindTex & BaseOpaqueBit) && (m_prims[first].color >> 24) == 255) {
         QVarLengthArray<qreal, 8> opacities;
@@ -5069,7 +5137,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
             && m_rhi->backend() == QRhi::Vulkan && startupProgram.exists())
         (*startupProgram)->seed(m_rhi, rub);
 #endif
-    const bool gles = m_orderBuf ? usesGlesOrderBuffer(m_orderBuf) : usesGlesRecords(m_rhi);
+    const bool gles = usesGlesRecords(m_rhi, m_orderBuf);
     struct {
         float projection[16];
         float pixelSize[2];
@@ -5279,15 +5347,23 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
     if (quad) {
         auto &blocks = quad->blocks;
         auto &hidden = quad->hidden;
-        hidden.clear();
-        if (uploadDrawList || m_dirtyPrims.isValid() || m_dirtyStates.isValid()) {
+        const bool reset = uploadDrawList || m_dirtyPrims.isValid() || m_dirtyStates.isValid()
+                || (gles && m_dirtySlowVerts.isValid());
+        if (reset) {
             blocks.clear();
-        } else if (m_dirtyRoots.isValid() && !m_cullActive && m_order.size() >= QuadBlock::MinQuads) {
+            hidden.clear();
+        }
+        const bool scan = reset ? gles && m_fullUploadPending && m_slowElems.size() >= QuadBlock::MinQuads
+                                : m_dirtyRoots.isValid();
+        if (scan && !m_cullActive && m_order.size() >= QuadBlock::MinQuads) {
             QuadBlock::extend(blocks, m_order.size(), [&](QuadBlock &block, size_t j) {
                 const quint32 i = m_order[j];
                 if (m_primSlow[i] != SlowNone) {
                     const auto &e = m_slowElems[m_primSlow[i]];
-                    const auto clip = m_states[e.stateIndex].clipIndex;
+                    const auto &state = m_states[e.stateIndex];
+                    if (gles && e.node && isDistanceFieldText(e.node->activeMaterial()))
+                        return block.includeGlyphs(state, e.node->geometry(), e.vertexCount, e.vbCapacity);
+                    const auto clip = state.clipIndex;
                     if (clip == ClipNone || !e.node || !isInternalRect(*e.node)
                             || m_clipChainHasNonRect[clip])
                         return false;
@@ -5302,8 +5378,10 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
             });
         }
         const auto *view = viewData.projection;
-        if (!blocks.empty() && !m_cullActive && canTrimBlocks(view, vpr, deviceRect())) {
-            hidden.resize((m_order.size() + QuadBlock::Size - 1) / QuadBlock::Size);
+        if (blocks.empty() || m_cullActive || !canTrimBlocks(view, vpr, deviceRect())) {
+            hidden.clear();
+        } else if (hidden.empty() || viewDataChanged || m_dirtyRoots.isValid()) {
+            hidden.assign((m_order.size() + QuadBlock::Size - 1) / QuadBlock::Size, 0);
             std::ranges::transform(blocks, hidden.begin(), [&](const QuadBlock &block) {
                 return block.outside(m_roots, view);
             });
@@ -5856,7 +5934,13 @@ bool Renderer::ensurePipelines()
             const bool split = compact && records.opaqueIsBasic
                     && (!(records.requiredPipelines & 1u) || records.scissorOnly());
             auto &p = records.pipelines;
-            const bool single = records.usesOnlyFirstSampler;
+            bool &single = records.usesOnlyFirstSampler;
+#if defined(Q_OS_ANDROID) && QT_CONFIG(opengl)
+            if (single && !(records.requiredPipelines & 3u) && startupProgram.exists()
+                    && (p.basic.plain[0] || p.basic.plain[1]
+                        || (*startupProgram)->readyFor.load(std::memory_order_acquire) == QRhi::OpenGLES2))
+                single = false;
+#endif
             auto &active = !basic ? p.standard : single ? p.singleSampler : p.basic;
             auto &clipped = compact ? p.compact : !scissor ? active.clipped
                     : single ? p.singleSamplerScissor : p.scissor;
@@ -5874,7 +5958,9 @@ bool Renderer::ensurePipelines()
                 if (slot)
                     continue;
 #if defined(Q_OS_ANDROID) && QT_CONFIG(opengl)
-                if (compact && startupProgram.exists())
+                if (compact && compactProgram.exists())
+                    (*compactProgram)->seed(m_rhi, nullptr);
+                else if (basic && startupProgram.exists())
                     (*startupProgram)->seed(m_rhi, nullptr);
 #endif
                 slot.reset(createGlesQuad({m_rhi, m_shared, rt, m_srb}, records, i, split && i == 0));
@@ -6323,8 +6409,7 @@ void Renderer::render()
         m_shared->layerAtlas->flush(rt.cb);
 
     if (auto *batch = m_needsFullRebuild ? multiviewBatch(this) : nullptr;
-            batch || (rt.multiViewCount >= 2 && (m_rhi->backend() == QRhi::OpenGLES2
-                                                 || m_rhi->backend() == QRhi::Vulkan))) [[unlikely]] {
+            batch || (rt.multiViewCount >= 2 && m_rhi->isFeatureSupported(QRhi::MultiView))) [[unlikely]] {
         if (!batch) {
             destroyGpuResources();
             m_needsFullRebuild = true;
@@ -6484,19 +6569,16 @@ void Renderer::recordDraws(QRhiCommandBuffer *cb, const QRhiViewport &viewport, 
                     const quint32 end = first + run.count;
                     auto it = first ? std::ranges::upper_bound(ranges, first, {}, &ClipRange::end)
                                     : ranges.cbegin();
-                    for (; it != ranges.cend(); ++it) {
+                    for (; it != ranges.cend() && first < end; ++it) {
                         const auto [index, limit] = *it;
                         const auto scissor = scissorForClip(index);
-                        const auto rect = scissor.scissor();
-                        if (rect[2] > 0 && rect[3] > 0) {
+                        if (const auto rect = scissor.scissor(); rect[2] > 0 && rect[3] > 0) {
                             Q_ASSERT(gles || !(first & SkipVertexClip));
                             run.base = gles ? first : first | SkipVertexClip;
                             bindRun(run, pipeline);
                             cb->setScissor(scissor);
                             cb->draw(4, std::min(end, limit) - first);
                         }
-                        if (limit >= end)
-                            break;
                         first = limit;
                     }
                     continue;
