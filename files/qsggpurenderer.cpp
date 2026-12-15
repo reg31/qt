@@ -28,6 +28,7 @@
 #endif
 
 #include <QtGui/private/qrhi_p.h>
+#include <QtGui/qimage.h>
 #include <QtGui/qtransform.h>
 #include <QtGui/qwindow.h>
 #if (defined(Q_OS_ANDROID) || defined(Q_OS_WIN)) && QT_CONFIG(opengl)
@@ -47,6 +48,7 @@
 #include <QtQml/qqmlengine.h>
 #include <QtQuick/qquickwindow.h>
 #include <QtQuick/private/qsgdistancefieldglyphnode_p_p.h>
+#include <QtQuick/private/qsginternaltextnode_p.h>
 #include <QtQuick/private/qsgrhisupport_p.h>
 #include <rhi/qrhi_platform.h>
 #if QT_CONFIG(vulkan) && __has_include(<vulkan/vulkan.h>)
@@ -478,7 +480,9 @@ static bool isDistanceFieldText(const QSGMaterial *material)
     const auto &type = typeid(*material);
     return type == typeid(QSGDistanceFieldTextMaterial)
             || type == typeid(QSGDistanceFieldOutlineTextMaterial)
-            || type == typeid(QSGDistanceFieldShiftedStyleTextMaterial);
+            || type == typeid(QSGDistanceFieldShiftedStyleTextMaterial)
+            || type == typeid(QSGHiQSubPixelDistanceFieldTextMaterial)
+            || type == typeid(QSGLoQSubPixelDistanceFieldTextMaterial);
 }
 
 struct QuadBlock {
@@ -1600,8 +1604,10 @@ bool Renderer::isSupported(QRhi *rhi, QSGRendererInterface::RenderMode renderMod
             || rhi->resourceLimit(QRhi::MaxPushConstantsSize) < int(sizeof(quint32))))
         return false;
 
-    if (gles && (!qEnvironmentVariableIsEmpty("QSG_NO_DEPTH_BUFFER")
-                 || !rhi->isTextureFormatSupported(QRhiTexture::RGBA32UI)
+    if (!qEnvironmentVariableIsEmpty("QSG_NO_DEPTH_BUFFER"))
+        return false;
+
+    if (gles && (!rhi->isTextureFormatSupported(QRhiTexture::RGBA32UI)
                  || rhi->resourceLimit(QRhi::TextureSizeMax) < 5 * RecordsPerRow))
         return false;
 
@@ -1668,6 +1674,13 @@ Renderer::Renderer(QSGDefaultRenderContext *ctx, QSGRendererInterface::RenderMod
     , m_context(ctx)
 {
     Q_UNUSED(renderMode);
+#if defined(Q_OS_ANDROID) || defined(Q_OS_WIN)
+    [[maybe_unused]] static const bool layerAtlasDefaulted = [] {
+        if (!qEnvironmentVariableIsSet("QSG_GPU_LAYER_ATLAS"))
+            qputenv("QSG_GPU_LAYER_ATLAS", "0");
+        return true;
+    }();
+#endif
     m_rhi = m_context->rhi();
     static std::atomic<quint32> generationSeed{ 0 };
     m_contentGeneration = quint64(generationSeed.fetch_add(1, std::memory_order_relaxed) + 1) << 32;
@@ -1804,11 +1817,15 @@ void Renderer::logFeatures()
 
 namespace {
 
-class MultiviewBatch final : public QSGBatchRenderer::Renderer
+class FallbackBatch final : public QSGBatchRenderer::Renderer
 {
 public:
     using QSGBatchRenderer::Renderer::Renderer;
     using QSGBatchRenderer::Renderer::releaseCachedResources;
+    bool gpuReleaseDeferred = false;
+#if defined(Q_OS_ANDROID)
+    quint64 smallLayerGeneration = 0;
+#endif
 
     void draw(const QSGRenderer &source)
     {
@@ -1828,10 +1845,10 @@ public:
     }
 };
 
-static MultiviewBatch *multiviewBatch(const QSGRenderer *owner)
+static FallbackBatch *fallbackBatch(const QSGRenderer *owner)
 {
     for (QObject *child : owner->children()) {
-        if (auto *batch = dynamic_cast<MultiviewBatch *>(child))
+        if (auto *batch = dynamic_cast<FallbackBatch *>(child))
             return batch;
     }
     return nullptr;
@@ -1841,7 +1858,7 @@ static MultiviewBatch *multiviewBatch(const QSGRenderer *owner)
 
 Renderer::~Renderer()
 {
-    delete multiviewBatch(this);
+    delete fallbackBatch(this);
     destroyGpuResources();
     releaseSharedState(m_context, m_shared);
     m_shared = nullptr;
@@ -1863,13 +1880,13 @@ static bool isInternalRect(const QSGNode &node)
             && typeid(node) == typeid(QSGDefaultInternalRectangleNode);
 }
 
-static bool requiresMaterialShader(const QSGGeometryNode &node, [[maybe_unused]] bool gles)
+static bool requiresMaterialShader(const QSGGeometryNode &node, [[maybe_unused]] bool nativeText)
 {
     const auto *material = node.activeMaterial();
     if (!material)
         return false;
 #if defined(Q_OS_ANDROID)
-    if (gles && node.flags().testFlag(QSGNode::IsVisitableNode) && isDistanceFieldText(material))
+    if (nativeText && node.flags().testFlag(QSGNode::IsVisitableNode) && isDistanceFieldText(material))
         return true;
 #endif
     if (typeid(*material) == typeid(QSGFlatColorMaterial)) {
@@ -1903,6 +1920,50 @@ void Renderer::maybePromoteToRoot(QSGNode *node)
     qCDebug(lcGpuRenderer, "promoted transform node %p to a root", static_cast<void *>(node));
 }
 
+#if defined(Q_OS_ANDROID)
+static bool isRectLayer(const QSGNode *node)
+{
+    for (auto *child = node->firstChild(); child; child = child->nextSibling()) {
+        if (child->type() == QSGNode::GeometryNodeType) {
+            if (!isInternalRect(*child))
+                return false;
+            const auto *rect = static_cast<const QSGGeometryNode *>(child);
+            const auto *material = rect->activeMaterial();
+            if (!rect->geometry() || rect->geometry()->vertexCount() != 4
+                    || !material || typeid(*material) != typeid(QSGVertexColorMaterial))
+                return false;
+        } else if (child->type() != QSGNode::BasicNodeType && child->type() != QSGNode::TransformNodeType
+                   && child->type() != QSGNode::OpacityNodeType) {
+            return false;
+        }
+        if (child->firstChild() && !isRectLayer(child))
+            return false;
+    }
+    return true;
+}
+
+static void prepareText(QSGNode *node)
+{
+    if (node->type() == QSGNode::GeometryNodeType && node->flags().testFlag(QSGNode::UsePreprocess)
+            && typeid(*node) == typeid(QSGDistanceFieldGlyphNode)) {
+        auto *glyph = static_cast<QSGGlyphNode *>(node);
+        auto *parent = node->parent();
+        if (parent && parent->type() == QSGNode::ClipNodeType)
+            parent = parent->parent();
+        auto *text = dynamic_cast<QSGInternalTextNode *>(parent);
+        const auto *material = glyph->material();
+        if (text && text->textStyle() == QSGTextNode::Normal && !glyph->geometry()->vertexCount()
+                && (!material || typeid(*material) == typeid(QSGDistanceFieldTextMaterial))
+                && qEnvironmentVariableIsEmpty("QSG_DISTANCEFIELD_ANTIALIASING")) {
+            glyph->setPreferredAntialiasingMode(QSGGlyphNode::HighQualitySubPixelAntialiasing);
+            glyph->update();
+        }
+    }
+    for (auto *child = node->firstChild(); child; child = child->nextSibling())
+        prepareText(child);
+}
+#endif
+
 void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
 {
     QSGRenderer::nodeChanged(node, state);
@@ -1918,7 +1979,12 @@ void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
                  | QSGNode::DirtyGeometry | QSGNode::DirtyMaterial | QSGNode::DirtyForceUpdate)) {
         ++m_contentGeneration;
     }
-    if (m_needsFullRebuild && multiviewBatch(this)) [[unlikely]]
+#if defined(Q_OS_ANDROID)
+    if ((state & QSGNode::DirtyNodeAdded) && !m_subpixelTextSupported && m_rhi->backend() == QRhi::Vulkan)
+        prepareText(node);
+#endif
+
+    if (m_needsFullRebuild && fallbackBatch(this)) [[unlikely]]
         return;
 
     if (state == QSGNode::DirtyForceUpdate && node->type() == QSGNode::TransformNodeType
@@ -2010,10 +2076,15 @@ void Renderer::nodeWasRemoved(QSGNode *node)
 
 void Renderer::releaseCachedResources()
 {
-    if (auto *batch = multiviewBatch(this))
+    if (auto *batch = fallbackBatch(this)) {
         batch->releaseCachedResources();
-    else
+        if (std::exchange(batch->gpuReleaseDeferred, false)) {
+            destroyGpuResources();
+            m_slowElems.clear();
+        }
+    } else {
         destroyGpuResources();
+    }
     m_needsFullRebuild = true;
 }
 
@@ -2026,10 +2097,8 @@ void Renderer::destroyGpuResources()
         releaseTextureSet(set);
     m_textureSets.clear();
     m_srb = nullptr;
-    if (usesGlesRecords(m_rhi))
-        glesRecords.erase(this);
-    else
-        deferredQuadPipelines.erase(this);
+    glesRecords.erase(this);
+    deferredQuadPipelines.erase(this);
     m_textureSetSrbsDirty = true;
     deleteAndNull(m_primBuf, m_stateBuf, m_orderBuf, m_gradientBuf, m_clipBuf, m_rootBuf,
                   m_viewUbuf);
@@ -2839,8 +2908,10 @@ void Renderer::prepareSlowElement(SlowElement &e, QRhiResourceUpdateBatch *rub)
         e.srb->setBindings(bindings.cbegin(), bindings.cend());
         if (sameLayout)
             e.srb->updateResources();
-        else if (!createSrb(e.srb, "slow-path srb"))
+        else if (!createSrb(e.srb, "slow-path srb")) {
+            e.pipeline = nullptr;
             return;
+        }
     }
     if (reusePipeline)
         return;
@@ -3720,7 +3791,6 @@ void Renderer::assignIncrementalZ()
 
 void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResourceUpdateBatch *rub)
 {
-    const bool gles = usesGlesRecords(m_rhi, m_orderBuf);
     QVarLengthArray<BuiltPrim, 16> built;
     QVarLengthArray<quint32, shaderTextureCount> pendingTextures;
     constexpr quint32 maxDepthSlots = 1u << (std::numeric_limits<float>::digits - 1);
@@ -3847,7 +3917,7 @@ void Renderer::buildSceneFromNode(QSGNode *root, BuildContext initial, QRhiResou
 
             built.clear();
             const QMatrix4x4 abs = m_roots[ctx.rootSlot].abs * ctx.local;
-            if (forceSlow || requiresMaterialShader(*gn, gles) || !buildPrimsForNode(gn, abs, rub, &built)) {
+            if (forceSlow || requiresMaterialShader(*gn, !m_subpixelTextSupported) || !buildPrimsForNode(gn, abs, rub, &built)) {
                 if (m_structuralWalk) {
                     m_structuralAbort = true;
                     return;
@@ -4820,7 +4890,7 @@ bool Renderer::patchGeometryNode(QSGGeometryNode *gn, QRhiResourceUpdateBatch *r
     });
 
     QVarLengthArray<BuiltPrim, 16> built;
-    if (requiresMaterialShader(*gn, usesGlesRecords(m_rhi, m_orderBuf)) || !buildPrimsForNode(gn, abs, rub, &built))
+    if (requiresMaterialShader(*gn, !m_subpixelTextSupported) || !buildPrimsForNode(gn, abs, rub, &built))
         return false;
     if (quint32(built.size()) > span.capacity) {
         m_slackNodes.insert(gn);
@@ -5308,9 +5378,9 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         rub->uploadStaticBuffer(m_arenaInstanceBuf, 0, quint32(ids.size()) * sizeof(quint32), ids.constData());
     }
     if (newDummyTexture) {
-        const quint32 white = 0xffffffffu;
+        constexpr quint32 transparent = 0;
         rub->uploadTexture(newDummyTexture.get(),
-                           QRhiTextureUploadEntry(0, 0, QRhiTextureSubresourceUploadDescription(&white, 4)));
+                           QRhiTextureUploadEntry(0, 0, QRhiTextureSubresourceUploadDescription(&transparent, sizeof(transparent))));
         m_shared->dummyTexture = newDummyTexture.release();
     }
 
@@ -5348,10 +5418,10 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
         auto &blocks = quad->blocks;
         auto &hidden = quad->hidden;
         const bool reset = uploadDrawList || m_dirtyPrims.isValid() || m_dirtyStates.isValid()
-                || (gles && m_dirtySlowVerts.isValid());
+                || m_dirtySlowVerts.isValid();
         if (reset)
             clearAll(blocks, hidden);
-        const bool scan = reset ? gles && m_fullUploadPending && m_slowElems.size() >= QuadBlock::MinQuads
+        const bool scan = reset ? m_fullUploadPending && m_slowElems.size() >= QuadBlock::MinQuads
                                 : m_dirtyRoots.isValid();
         if (scan && !m_cullActive && m_order.size() >= QuadBlock::MinQuads) {
             QuadBlock::extend(blocks, m_order.size(), [&](QuadBlock &block, size_t j) {
@@ -5359,7 +5429,7 @@ bool Renderer::ensureResources(QRhiResourceUpdateBatch *rub)
                 if (m_primSlow[i] != SlowNone) {
                     const auto &e = m_slowElems[m_primSlow[i]];
                     const auto &state = m_states[e.stateIndex];
-                    if (gles && e.node && isDistanceFieldText(e.node->activeMaterial()))
+                    if (e.node && isDistanceFieldText(e.node->activeMaterial()))
                         return block.includeGlyphs(state, e.node->geometry(), e.vertexCount, e.vbCapacity);
                     const auto clip = state.clipIndex;
                     if (clip == ClipNone || !e.node || !isInternalRect(*e.node)
@@ -6395,6 +6465,64 @@ bool Renderer::usesRhiTexture(QRhiTexture *texture) const
     return false;
 }
 
+#if defined(Q_OS_WIN)
+static void packAtlasUploads(QRhiResourceUpdateBatch *rub)
+{
+    using Batch = QRhiResourceUpdateBatchPrivate;
+    auto *batch = Batch::get(rub);
+    for (int i = 0; i < batch->activeTextureOpCount; ++i) {
+        auto &op = batch->textureOps[i];
+        if (op.type != Batch::TextureOp::Upload || !op.dst || op.subresDesc.size() != 5
+                || (op.dst->format() != QRhiTexture::RGBA8 && op.dst->format() != QRhiTexture::BGRA8))
+            continue;
+        auto &entries = op.subresDesc;
+        const auto &center = entries[4].desc;
+        const QImage src = center.image();
+        if (src.isNull() || src.width() > 256 || src.height() > 256
+                || (src.format() != QImage::Format_ARGB32_Premultiplied
+                    && src.format() != QImage::Format_RGBA8888_Premultiplied && src.format() != QImage::Format_RGB32)
+                || !center.data().isEmpty() || center.dataStride()
+                || !center.sourceSize().isEmpty() || !center.sourceTopLeft().isNull()
+                || entries[4].level || entries[4].layer)
+            continue;
+        const int w = src.width(), h = src.height();
+        const auto point = center.destinationTopLeft();
+        const auto limit = op.dst->pixelSize();
+        if (point.x() < 1 || point.y() < 1 || limit.width() <= w || limit.height() <= h
+                || point.x() >= limit.width() - w || point.y() >= limit.height() - h)
+            continue;
+        const auto origin = point - QPoint(1, 1);
+        const auto strip = [&](int slot, QPoint delta, QSize size) {
+            const auto &s = entries[slot];
+            const auto &d = s.desc;
+            return s.level == 0 && s.layer == 0 && d.sourceSize() == size && d.sourceTopLeft().isNull()
+                    && d.destinationTopLeft() == origin + delta && !d.dataStride()
+                    && d.image().isNull() && d.data().size() >= size.width() * size.height() * 4;
+        };
+        if (!strip(0, {0, 0}, {w + 2, 1}) || !strip(1, {0, h + 1}, {w + 2, 1})
+                || !strip(2, {0, 1}, {1, h}) || !strip(3, {w + 1, 1}, {1, h}))
+            continue;
+        QImage padded(w + 2, h + 2, src.format());
+        if (padded.isNull())
+            continue;
+        memcpy(padded.scanLine(0), entries[0].desc.data().constData(), (w + 2) * 4);
+        memcpy(padded.scanLine(h + 1), entries[1].desc.data().constData(), (w + 2) * 4);
+        const auto left = entries[2].desc.data();
+        const auto right = entries[3].desc.data();
+        for (int y = 0; y < h; ++y) {
+            auto *line = padded.scanLine(y + 1);
+            memcpy(line, left.constData() + y * 4, 4);
+            memcpy(line + 4, src.constScanLine(y), w * 4);
+            memcpy(line + (w + 1) * 4, right.constData() + y * 4, 4);
+        }
+        QRhiTextureSubresourceUploadDescription desc(padded);
+        desc.setDestinationTopLeft(origin);
+        entries[0].desc = desc;
+        entries.resize(1);
+    }
+}
+#endif
+
 void Renderer::render()
 {
     const QSGRenderTarget &rt(renderTarget());
@@ -6404,23 +6532,56 @@ void Renderer::render()
     if (m_shared->layerAtlas)
         m_shared->layerAtlas->flush(rt.cb);
 
-    if (auto *batch = m_needsFullRebuild ? multiviewBatch(this) : nullptr;
-            batch || (rt.multiViewCount >= 2 && m_rhi->isFeatureSupported(QRhi::MultiView))) [[unlikely]] {
-        if (!batch) {
+    const auto drawBatch = [this, &rt](FallbackBatch *batch, QRhiResourceUpdateBatch *updates = nullptr) {
+        if (updates) {
+            rt.cb->resourceUpdate(updates);
+        } else if (!batch || std::exchange(batch->gpuReleaseDeferred, false)) {
             destroyGpuResources();
+            m_slowElems.clear();
+        }
+        if (!batch) {
+            clearAll(m_dirtyStateRoots, m_dirtyPrimNodes, m_nodeToPrim, m_nodeToSlow, m_primTex,
+                     m_roots, m_nodeToRootSlot, m_promotedRoots, m_opacityCulledNodes, m_slackNodes,
+                     m_clipNodeToIndex, m_clips);
             m_needsFullRebuild = true;
             m_sceneReady = false;
-            clearAll(m_dirtyStateRoots, m_dirtyPrimNodes, m_nodeToPrim, m_nodeToSlow, m_slowElems,
-                     m_primTex, m_roots, m_nodeToRootSlot, m_promotedRoots, m_opacityCulledNodes,
-                     m_slackNodes, m_clipNodeToIndex, m_clips);
-            batch = new MultiviewBatch(m_context, QSGRendererInterface::RenderMode2D);
+            batch = new FallbackBatch(m_context, QSGRendererInterface::RenderMode2D);
             batch->setParent(this);
+            batch->gpuReleaseDeferred = updates != nullptr;
+#if defined(Q_OS_ANDROID)
+            if (!updates && rt.multiViewCount < 2)
+                batch->smallLayerGeneration = m_contentGeneration;
+#endif
         }
         const auto &callbacks = m_renderPassRecordingCallbacks;
         batch->setRenderPassRecordingCallbacks(callbacks.start, callbacks.end, callbacks.userData);
         batch->draw(*this);
-        return;
+    };
+    auto *batch = m_needsFullRebuild ? fallbackBatch(this) : nullptr;
+#if defined(Q_OS_ANDROID)
+    if (m_needsFullRebuild && m_prims.empty() && (!batch || batch->smallLayerGeneration)) {
+        constexpr int maxLayerRects = 2;
+        const auto *root = rootNode();
+        const int count = root ? subtreeRenderableCount(root) : 0;
+        const bool layer = root && root->parent() && count <= maxLayerRects
+                && rt.rt->resourceType() == QRhiResource::TextureRenderTarget;
+        if (batch) {
+            if (rt.multiViewCount >= 2)
+                batch->smallLayerGeneration = 0;
+            else if (!layer || (batch->smallLayerGeneration != m_contentGeneration && !isRectLayer(root)))
+                delete std::exchange(batch, nullptr);
+            else
+                batch->smallLayerGeneration = m_contentGeneration;
+        } else if (layer && count && rt.multiViewCount < 2 && m_rhi->backend() == QRhi::Vulkan
+                   && !LayerAtlas::isEnabled() && isRectLayer(root)) {
+            const auto driver = m_rhi->driverInfo();
+            if (driver.vendorId == MaliG72::VendorId && driver.deviceId == MaliG72::DeviceId)
+                return drawBatch(nullptr);
+        }
     }
+#endif
+    if (batch || (rt.multiViewCount >= 2 && m_rhi->isFeatureSupported(QRhi::MultiView))) [[unlikely]]
+        return drawBatch(batch);
 
     QElapsedTimer timer;
     const bool logFrames = lcGpuRenderer().isDebugEnabled();
@@ -6430,13 +6591,29 @@ void Renderer::render()
     const bool wasReady = m_sceneReady;
 
     QRhiResourceUpdateBatch *rub = m_rhi->nextResourceUpdateBatch();
-    prepareFrame(rub);
+    if (!prepareFrame(rub) && !m_order.empty() && !m_skippedNodes && rt.multiViewCount < 2
+            && !m_rhi->isDeviceLost()) [[unlikely]] {
+        qCWarning(lcGpuRenderer, "GPU scene preparation failed; switching to the batch renderer");
+        return drawBatch(nullptr, rub);
+    }
+#if defined(Q_OS_WIN)
+    if (m_rhi->backend() == QRhi::D3D12)
+        packAtlasUploads(rub);
+#endif
     const qint64 t0 = logFrames ? timer.nsecsElapsed() : 0;
     rub = recordCullPass(rt.cb, rub);
     buildArenaSpanIcbs(rt.cb, &rub);
 
-    rt.cb->beginPass(rt.rt, clearColor(), QRhiDepthStencilClearValue(1.0f, 0), rub,
-                     QRhiCommandBuffer::ExternalContent);
+#if defined(Q_OS_ANDROID)
+    QRhiCommandBuffer::BeginPassFlags passFlags = QRhiCommandBuffer::ExternalContent;
+    if (rt.rt->resourceType() == QRhiResource::TextureRenderTarget
+            && m_rhi->backend() == QRhi::Vulkan && m_slowElems.empty()
+            && !m_renderPassRecordingCallbacks.start && !m_renderPassRecordingCallbacks.end)
+        passFlags = {};
+#else
+    constexpr auto passFlags = QRhiCommandBuffer::ExternalContent;
+#endif
+    rt.cb->beginPass(rt.rt, clearColor(), QRhiDepthStencilClearValue(1.0f, 0), rub, passFlags);
     const qint64 t1 = logFrames ? timer.nsecsElapsed() : 0;
 
     if (m_renderPassRecordingCallbacks.start)
@@ -6450,15 +6627,6 @@ void Renderer::render()
         if (!wasReady && m_sceneReady) [[unlikely]]
             rendererData(this, usesGlesOrderBuffer(m_orderBuf)).retryRequested = false;
     }
-    if (!m_sceneReady && !m_order.empty() && rt.multiViewCount < 2
-            && rt.rt->resourceType() == QRhiResource::SwapChainRenderTarget && !m_rhi->isDeviceLost()) {
-        auto *sc = static_cast<QRhiSwapChainRenderTarget *>(rt.rt)->swapChain();
-        if (sc && sc->window() && !std::exchange(rendererData(this, usesGlesRecords(m_rhi)).retryRequested, true)) {
-            qCWarning(lcGpuRenderer, "Scene preparation failed; requesting one redraw");
-            QMetaObject::invokeMethod(sc->window(), &QWindow::requestUpdate, Qt::QueuedConnection);
-        }
-    }
-
     if (m_renderPassRecordingCallbacks.end)
         m_renderPassRecordingCallbacks.end(m_renderPassRecordingCallbacks.userData);
 
@@ -6476,6 +6644,21 @@ void Renderer::render()
                 wasFullRebuild, t0 / 1000, (t1 - t0) / 1000,
                 (t2 - t1) / 1000, m_cullThisFrame ? 1 : 0, m_tiledThisFrame ? 1 : 0,
                 rt.cb->lastCompletedGpuTime() * 1e6);
+    }
+
+    if (!m_sceneReady && !m_order.empty() && rt.multiViewCount < 2 && !m_rhi->isDeviceLost()) {
+        const auto type = rt.rt->resourceType();
+        auto *sc = type == QRhiResource::SwapChainRenderTarget
+                ? static_cast<QRhiSwapChainRenderTarget *>(rt.rt)->swapChain() : nullptr;
+        auto *win = sc ? sc->window() : nullptr;
+        if ((win || type == QRhiResource::TextureRenderTarget)
+                && !std::exchange(rendererData(this, usesGlesRecords(m_rhi, m_orderBuf)).retryRequested, true)) {
+            qCWarning(lcGpuRenderer, "Scene preparation failed; requesting one redraw");
+            if (win)
+                QMetaObject::invokeMethod(win, &QWindow::requestUpdate, Qt::QueuedConnection);
+            else
+                Q_EMIT sceneGraphChanged();
+        }
     }
 }
 
