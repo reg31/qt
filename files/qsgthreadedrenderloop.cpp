@@ -58,85 +58,56 @@ QSGThreadedRenderLoop::Window *QSGThreadedRenderLoop::windowFor(QQuickWindow *wi
     return it != m_windows.end() ? &*it : nullptr;
 }
 
-class WMWindowEvent
-{
-public:
-    WMWindowEvent(QQuickWindow *c) : window(c) { }
-    QQuickWindow *window;
-};
-
-class WMObscureEvent { };
-
 using RenderThreadWaitToken = std::shared_ptr<std::atomic<bool>>;
 
-class WMExposedEvent : public WMWindowEvent
-{
-public:
-    WMExposedEvent(QQuickWindow *c)
-        : WMWindowEvent(c)
-        , size(c->size())
-        , dpr(float(c->effectiveDevicePixelRatio()))
+struct WMObscureEvent {};
+
+struct WMWindowState {
+    explicit WMWindowState(QQuickWindow *w)
+        : window(w), size(w->size()), dpr(float(w->effectiveDevicePixelRatio()))
     {}
+
+    QQuickWindow *window;
     QSize size;
     float dpr;
 };
 
-class WMTryReleaseEvent : public WMWindowEvent
-{
-public:
-    WMTryReleaseEvent(QQuickWindow *win, bool destroy, bool needsFallbackSurface, RenderThreadWaitToken waitToken)
-        : WMWindowEvent(win)
-        , inDestructor(destroy)
-        , needsFallbackSurface(needsFallbackSurface)
-        , done(std::move(waitToken))
-    {}
-
-    bool inDestructor;
-    bool needsFallbackSurface;
-    RenderThreadWaitToken done;
+struct WMExposedEvent : WMWindowState {
+    using WMWindowState::WMWindowState;
 };
 
-class WMSyncEvent : public WMWindowEvent
-{
-public:
-    WMSyncEvent(QQuickWindow *c, bool inExpose, QRhiSwapChainProxyData proxyData, uint64_t serial)
-        : WMWindowEvent(c)
-        , size(c->size())
-        , dpr(float(c->effectiveDevicePixelRatio()))
-        , syncInExpose(inExpose)
-        , scProxyData(std::move(proxyData))
-        , serial(serial)
+struct WMSyncEvent : WMWindowState {
+    WMSyncEvent(QQuickWindow *w, bool inExpose, const QRhiSwapChainProxyData &proxyData, uint64_t syncSerial)
+        : WMWindowState(w), syncInExpose(inExpose), scProxyData(proxyData), serial(syncSerial)
     {}
-    QSize size;
-    float dpr;
+
     bool syncInExpose;
     QRhiSwapChainProxyData scProxyData;
     uint64_t serial;
 };
 
+struct WMTryReleaseEvent {
+    QQuickWindow *window;
+    bool inDestructor;
+    bool needsFallbackSurface;
+    RenderThreadWaitToken done;
+};
 
-class WMGrabEvent : public WMWindowEvent
-{
-public:
-    WMGrabEvent(QQuickWindow *c, QImage *result, RenderThreadWaitToken waitToken) :
-        WMWindowEvent(c), image(result), done(std::move(waitToken)) {}
+struct WMGrabEvent {
+    QQuickWindow *window;
     QImage *image;
     RenderThreadWaitToken done;
 };
 
-class WMJobEvent : public WMWindowEvent
-{
-public:
-    WMJobEvent(QQuickWindow *c, QRunnable *postedJob)
-        : WMWindowEvent(c), job(postedJob) {}
+struct WMJobEvent {
+    WMJobEvent(QQuickWindow *w, QRunnable *postedJob) : window(w), job(postedJob) {}
+
+    QQuickWindow *window;
     std::unique_ptr<QRunnable> job;
 };
 
-class WMReleaseSwapchainEvent : public WMWindowEvent
-{
-public:
-    WMReleaseSwapchainEvent(QQuickWindow *c, RenderThreadWaitToken waitToken) :
-        WMWindowEvent(c), done(std::move(waitToken)) { }
+struct WMReleaseSwapchainEvent {
+    QQuickWindow *window;
     RenderThreadWaitToken done;
 };
 
@@ -154,7 +125,6 @@ class QSGRenderThreadEventQueue
 {
 public:
     QSGRenderThreadEventQueue()
-        : waiting(false)
     {
         m_queue.reserve(2);
         m_drainBuffer.reserve(2);
@@ -170,15 +140,10 @@ public:
             condition.wakeOne();
     }
 
-    std::vector<QSGRenderThreadEvent> &drain() {
+    std::vector<QSGRenderThreadEvent> &drainOrWait(bool wait = true)
+    {
         QMutexLocker lock(&mutex);
-        std::swap(m_queue, m_drainBuffer);
-        return m_drainBuffer;
-    }
-
-    std::vector<QSGRenderThreadEvent> &drainOrWait() {
-        QMutexLocker lock(&mutex);
-        if (m_queue.empty()) {
+        if (wait && m_queue.empty()) {
             waiting = true;
             do {
                 condition.wait(&mutex);
@@ -192,7 +157,7 @@ public:
 private:
     QMutex mutex;
     QWaitCondition condition;
-    bool waiting;
+    bool waiting = false;
     std::vector<QSGRenderThreadEvent> m_queue;
     std::vector<QSGRenderThreadEvent> m_drainBuffer;
 };
@@ -203,21 +168,15 @@ class QSGRenderThread : public QThread
     Q_OBJECT
 public:
     QSGRenderThread(QSGThreadedRenderLoop *w, QSGRenderContext *renderContext)
-        : wm(w)
-        , rhi(nullptr)
-        , ownRhi(true)
-        , sgrc(static_cast<QSGDefaultRenderContext *>(renderContext))
-        , pendingUpdate(0)
-        , sleeping(false)
-        , active(false)
-        , window(nullptr)
-        , stopEventProcessing(false)
+        : wm(w), sgrc(static_cast<QSGDefaultRenderContext *>(renderContext))
     {
 #if defined(Q_OS_QNX) || defined(Q_OS_INTEGRITY)
         setStackSize(1024 * 1024);
 #endif
     }
 
+    static QSGThreadedRenderLoop::Window *registerWindow(QSGThreadedRenderLoop *loop, QQuickWindow *window);
+    void prepareForStart(QQuickWindow *w);
     void invalidateGraphics(QQuickWindow *window, bool inDestructor, bool needsFallbackSurface);
 
     void processEvent(QSGRenderThreadEvent &e);
@@ -242,6 +201,7 @@ public:
 
     void processEventsAndWaitForMore();
     void processEvents();
+    void processBatch(bool wait);
     void postEvent(QSGRenderThreadEvent &&e);
 
     enum {
@@ -250,6 +210,18 @@ public:
         ExposeRequest       = 0x04 | RepaintRequest | SyncRequest
     };
 
+    QSize windowPixelSize() const
+    {
+        return QSize(int(windowSize.width() * dpr), int(windowSize.height() * dpr));
+    }
+
+    bool surfaceIsPresentable() const
+    {
+        return surfaceExposed.load(std::memory_order_acquire)
+                && !surfaceAboutToBeDestroyed.load(std::memory_order_acquire);
+    }
+
+    void initializeRenderContext(const QSize &pixelSize);
     void ensureRhiDevice();
     void publishRhiReady();
     void ensureRhi();
@@ -257,20 +229,20 @@ public:
     void handleDeviceLoss();
 
     QSGThreadedRenderLoop *wm;
-    QRhi *rhi;
-    bool ownRhi;
+    QRhi *rhi = nullptr;
+    bool ownRhi = true;
     // Declared before sgrc so it is destroyed after it, as the old destructor did.
     std::unique_ptr<QOffscreenSurface> offscreenSurface;
     std::unique_ptr<QSGDefaultRenderContext> sgrc;
 
     std::unique_ptr<QAnimationDriver> animatorDriver;
 
-    uint pendingUpdate;
-    bool sleeping;
+    uint pendingUpdate = 0;
+    bool sleeping = false;
 
-    std::atomic<bool> active;
+    std::atomic<bool> active{false};
 
-    QQuickWindow *window;
+    QQuickWindow *window = nullptr;
     QSize windowSize;
     float dpr = 1;
     QRhiSwapChainProxyData scProxyData;
@@ -286,7 +258,7 @@ public:
     std::atomic<bool> surfaceAboutToBeDestroyed{false};
     bool insideSync = false;
 
-    bool stopEventProcessing;
+    bool stopEventProcessing = false;
     QSGRenderThreadEventQueue eventQueue;
 
     std::atomic<uint64_t> syncAcknowledgedSerial{0};
@@ -338,6 +310,17 @@ constexpr int nsecsToMillis(qint64 nsecs) noexcept
 
 void QSGRenderThread::processEvent(QSGRenderThreadEvent &e)
 {
+    const auto applyWindowState = [this](const WMWindowState &state) {
+        window = state.window;
+        windowSize = state.size;
+        dpr = state.dpr;
+        m_lastPixelSize = windowPixelSize();
+    };
+    const auto complete = [](const RenderThreadWaitToken &done) {
+        done->store(true, std::memory_order_release);
+        done->notify_one();
+    };
+
     std::visit(overloaded {
     [&](WMObscureEvent &) {
         qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "WM_Obscure");
@@ -350,14 +333,9 @@ void QSGRenderThread::processEvent(QSGRenderThreadEvent &e)
     },
     [&](WMExposedEvent &e) {
         qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "WM_Exposed");
-        window = e.window;
-        windowSize = e.size;
-        dpr = e.dpr;
-        m_lastPixelSize = QSize(static_cast<int>(e.size.width() * e.dpr),
-                                static_cast<int>(e.size.height() * e.dpr));
+        applyWindowState(e);
         auto *cd = QQuickWindowPrivate::get(window);
-        const bool renderable = surfaceExposed.load(std::memory_order_acquire)
-                && !surfaceAboutToBeDestroyed.load(std::memory_order_acquire)
+        const bool renderable = surfaceIsPresentable()
                 && cd->hasActiveSwapchain && cd->swapchain
                 && !cd->swapchain->surfacePixelSize().isEmpty();
         if (renderable && !cd->hasRenderableSwapchain)
@@ -368,12 +346,8 @@ void QSGRenderThread::processEvent(QSGRenderThreadEvent &e)
         qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "WM_RequestSync");
         if (sleeping)
             stopEventProcessing = true;
-        window = e.window;
-        windowSize = e.size;
-        dpr = e.dpr;
-        m_lastPixelSize = QSize(static_cast<int>(e.size.width() * e.dpr),
-                                static_cast<int>(e.size.height() * e.dpr));
-        scProxyData = std::move(e.scProxyData);
+        applyWindowState(e);
+        scProxyData = e.scProxyData;
         currentSyncSerial = e.serial;
 
         pendingUpdate |= SyncRequest;
@@ -406,8 +380,7 @@ void QSGRenderThread::processEvent(QSGRenderThreadEvent &e)
             QSGRhiShaderEffectNode::garbageCollectMaterialTypeCache(window);
 #endif
         }
-        e.done->store(true, std::memory_order_release);
-        e.done->notify_one();
+        complete(e.done);
     },
     [&](WMGrabEvent &e) {
         qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "WM_Grab");
@@ -425,9 +398,7 @@ void QSGRenderThread::processEvent(QSGRenderThreadEvent &e)
                     QMetaObject::invokeMethod(e.window, &QQuickWindow::update, Qt::QueuedConnection);
                 }
             };
-            if (cd->hasActiveSwapchain && cd->swapchain
-                    && !surfaceAboutToBeDestroyed.load(std::memory_order_acquire)
-                    && surfaceExposed.load(std::memory_order_acquire)) {
+            if (cd->hasActiveSwapchain && cd->swapchain && surfaceIsPresentable()) {
                 rhi->makeThreadLocalNativeContextCurrent();
                 const QRhi::FrameOpResult beginFrameResult = rhi->beginFrame(cd->swapchain);
                 if (beginFrameResult == QRhi::FrameOpSuccess) {
@@ -451,8 +422,7 @@ void QSGRenderThread::processEvent(QSGRenderThreadEvent &e)
             }
         }
         qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "- waking gui to handle result");
-        e.done->store(true, std::memory_order_release);
-        e.done->notify_one();
+        complete(e.done);
     },
     [&](WMJobEvent &e) {
         qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "WM_PostJob");
@@ -471,8 +441,7 @@ void QSGRenderThread::processEvent(QSGRenderThreadEvent &e)
 
         wm->releaseSwapchain(e.window);
         qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "- swapchain released");
-        e.done->store(true, std::memory_order_release);
-        e.done->notify_one();
+        complete(e.done);
     }
     }, e);
 }
@@ -596,7 +565,7 @@ void QSGRenderThread::syncAndRender()
     };
 
     const uint update = std::exchange(pendingUpdate, 0);
-    const bool syncRequested = (update & SyncRequest);
+    const bool needsSync = (update & SyncRequest) && !syncDoneBeforeEnsure;
     const bool exposeRequested = (update & ExposeRequest) == ExposeRequest;
     const bool profileFrame = QSG_LOG_TIME_RENDERLOOP().isDebugEnabled();
     QElapsedTimer frameTimer;
@@ -610,9 +579,10 @@ void QSGRenderThread::syncAndRender()
 
     const bool animatorRunning = animatorDriver->isRunning();
     const bool hasValidSwapChain = cd->swapchain && !windowSize.isEmpty();
-    const auto surfaceIsPresentable = [this] {
-        return surfaceExposed.load(std::memory_order_acquire)
-                && !surfaceAboutToBeDestroyed.load(std::memory_order_acquire);
+    const auto abortBeforeSync = [&] {
+        if (needsSync)
+            acknowledgeSync();
+        abortProfile();
     };
     const auto requestRenderRetry = [this](bool emptySurface = false) {
         if (emptySurface) {
@@ -652,9 +622,7 @@ void QSGRenderThread::syncAndRender()
     if (hasValidSwapChain && !surfaceIsPresentable()) {
         qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "- surface is not presentable, skipping render");
         cd->hasRenderableSwapchain = false;
-        if (syncRequested && !syncDoneBeforeEnsure)
-            acknowledgeSync();
-        abortProfile();
+        abortBeforeSync();
         return;
     }
 
@@ -682,9 +650,7 @@ void QSGRenderThread::syncAndRender()
                         teardownGraphics();
                         requestRenderRetry();
                     }
-                    if (syncRequested && !syncDoneBeforeEnsure)
-                        acknowledgeSync();
-                    abortProfile();
+                    abortBeforeSync();
                     return;
                 }
 
@@ -698,9 +664,7 @@ void QSGRenderThread::syncAndRender()
                 if (!surfaceIsPresentable()) {
                     qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "- surface became non-presentable before beginFrame, skipping render");
                     cd->hasRenderableSwapchain = false;
-                    if (syncRequested && !syncDoneBeforeEnsure)
-                        acknowledgeSync();
-                    abortProfile();
+                    abortBeforeSync();
                     return;
                 }
 
@@ -722,9 +686,7 @@ void QSGRenderThread::syncAndRender()
                             || beginFrameResult == QRhi::FrameOpDeviceLost
                             || beginFrameResult == QRhi::FrameOpSwapChainOutOfDate)
                         requestRenderRetry();
-                    if (syncRequested && !syncDoneBeforeEnsure)
-                        acknowledgeSync();
-                    abortProfile();
+                    abortBeforeSync();
                     return;
                 }
             }
@@ -736,7 +698,7 @@ void QSGRenderThread::syncAndRender()
     if (!gpuStarted) {
         if (emptySurface)
             cd->hasRenderableSwapchain = false;
-        if (syncRequested && !syncDoneBeforeEnsure)
+        if (needsSync)
             acknowledgeSync();
         if (exposeRequested)
             requestRenderRetry(emptySurface);
@@ -745,7 +707,7 @@ void QSGRenderThread::syncAndRender()
     }
 
     Q_TRACE(QSG_sync_entry);
-    if (syncRequested && !syncDoneBeforeEnsure)
+    if (needsSync)
         sync();
     if (profileFrame)
         afterSyncTime = frameTimer.nsecsElapsed();
@@ -839,13 +801,18 @@ void QSGRenderThread::postEvent(QSGRenderThreadEvent &&e)
     eventQueue.addEvent(std::move(e));
 }
 
+void QSGRenderThread::processBatch(bool wait)
+{
+    auto &batch = eventQueue.drainOrWait(wait);
+    for (auto &event : batch)
+        processEvent(event);
+    batch.clear();
+}
+
 void QSGRenderThread::processEvents()
 {
     qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "--- begin processEvents()");
-    auto &batch = eventQueue.drain();
-    for (auto &e : batch)
-        processEvent(e);
-    batch.clear();
+    processBatch(false);
     qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "--- done processEvents()");
 }
 
@@ -853,13 +820,19 @@ void QSGRenderThread::processEventsAndWaitForMore()
 {
     qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "--- begin processEventsAndWaitForMore()");
     stopEventProcessing = false;
-    while (!stopEventProcessing) {
-        auto &batch = eventQueue.drainOrWait();
-        for (auto &event : batch)
-            processEvent(event);
-        batch.clear();
-    }
+    while (!stopEventProcessing)
+        processBatch(true);
     qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "--- done processEventsAndWaitForMore()");
+}
+
+void QSGRenderThread::initializeRenderContext(const QSize &pixelSize)
+{
+    QSGDefaultRenderContext::InitParams params;
+    params.rhi = rhi;
+    params.sampleCount = rhiSampleCount;
+    params.initialSurfacePixelSize = pixelSize;
+    params.maybeSurface = window;
+    sgrc->initialize(&params);
 }
 
 void QSGRenderThread::ensureRhiDevice()
@@ -887,18 +860,9 @@ void QSGRenderThread::ensureRhiDevice()
         if (profileRhiInit)
             rhiSetupTime = rhiInitTimer.nsecsElapsed();
         if (!sgrc->rhi()) {
-            const QSize pixelSize = m_lastPixelSize.isValid()
-                ? m_lastPixelSize
-                : QSize(static_cast<int>(windowSize.width() * dpr),
-                        static_cast<int>(windowSize.height() * dpr));
-            if (!pixelSize.isEmpty()) {
-                QSGDefaultRenderContext::InitParams params;
-                params.rhi = rhi;
-                params.sampleCount = rhiSampleCount;
-                params.initialSurfacePixelSize = pixelSize;
-                params.maybeSurface = window;
-                sgrc->initialize(&params);
-            }
+            const QSize pixelSize = m_lastPixelSize.isValid() ? m_lastPixelSize : windowPixelSize();
+            if (!pixelSize.isEmpty())
+                initializeRenderContext(pixelSize);
         }
         if (profileRhiInit) {
             const qint64 totalTime = rhiInitTimer.nsecsElapsed();
@@ -942,8 +906,7 @@ void QSGRenderThread::ensureRhi()
         return;
 
     if (!m_lastPixelSize.isValid())
-        m_lastPixelSize = QSize(static_cast<int>(windowSize.width() * dpr),
-                                static_cast<int>(windowSize.height() * dpr));
+        m_lastPixelSize = windowPixelSize();
 
     const QSize &pixelSize = m_lastPixelSize;
 
@@ -954,12 +917,7 @@ void QSGRenderThread::ensureRhi()
 
     if (!sgrc->rhi() && !pixelSize.isEmpty()) {
         rhi->makeThreadLocalNativeContextCurrent();
-        QSGDefaultRenderContext::InitParams params;
-        params.rhi = rhi;
-        params.sampleCount = rhiSampleCount;
-        params.initialSurfacePixelSize = pixelSize;
-        params.maybeSurface = window;
-        sgrc->initialize(&params);
+        initializeRenderContext(pixelSize);
     }
 
     if (!cd->swapchain && surfaceExposed.load(std::memory_order_acquire)) {
@@ -1217,6 +1175,45 @@ void QSGThreadedRenderLoop::releaseSwapchain(QQuickWindow *window)
     wd->hasActiveSwapchain = wd->hasRenderableSwapchain = wd->swapchainJustBecameRenderable = false;
 }
 
+QSGThreadedRenderLoop::Window *QSGRenderThread::registerWindow(QSGThreadedRenderLoop *loop,
+                                                               QQuickWindow *window)
+{
+    auto *context = QQuickWindowPrivate::get(window)->context;
+    loop->pendingRenderContexts.remove(context);
+    auto &w = loop->m_windows.emplace_back();
+    w.window = window;
+    w.actualWindowFormat = window->format();
+    w.thread = new QSGRenderThread(loop, context);
+    w.updateDuringSync = false;
+    w.badVSync = false;
+    w.psTimeAccumulator = 0.0f;
+    w.psTimeSampleCount = 0;
+    w.timeBetweenPolishAndSyncs.start();
+    return &w;
+}
+
+void QSGRenderThread::prepareForStart(QQuickWindow *w)
+{
+    window = w;
+    if (!rhi) {
+        auto *support = QSGRhiSupport::instance();
+        if (!offscreenSurface)
+            offscreenSurface.reset(support->maybeCreateOffscreenSurface(w));
+        windowSize = w->size();
+        dpr = float(w->effectiveDevicePixelRatio());
+        scProxyData = QRhi::updateSwapChainProxyData(support->rhiBackend(), w);
+        w->installEventFilter(wm);
+    }
+    auto *controller = QQuickWindowPrivate::get(w)->animationController.get();
+    if (controller->thread() != this)
+        controller->moveToThread(this);
+    active.store(true, std::memory_order_relaxed);
+    if (thread() == QThread::currentThread()) {
+        sgrc->moveToThread(this);
+        moveToThread(this);
+    }
+}
+
 void QSGThreadedRenderLoop::exposureChanged(QQuickWindow *window)
 {
     QPointer<QQuickWindow> safeWindow = window;
@@ -1257,42 +1254,13 @@ void QSGThreadedRenderLoop::exposureChanged(QQuickWindow *window)
 #endif
                 QQuickWindow *candidate = safeWindow.data();
                 qCDebug(QSG_LOG_RENDERLOOP) << "pre-warming render thread for" << candidate;
-                auto *wd = QQuickWindowPrivate::get(candidate);
-                auto *renderContext = wd->context;
-                pendingRenderContexts.remove(renderContext);
-                m_windows.emplace_back();
-                Window *w = &m_windows.back();
-                w->window = candidate;
-                w->actualWindowFormat = candidate->format();
-                w->thread = new QSGRenderThread(this, renderContext);
-                w->updateDuringSync = false;
-                w->badVSync = false;
-                w->psTimeAccumulator = 0.0f;
-                w->psTimeSampleCount = 0;
-                w->timeBetweenPolishAndSyncs.start();
-                auto *rhiSupport = QSGRhiSupport::instance();
-                w->thread->offscreenSurface.reset(rhiSupport->maybeCreateOffscreenSurface(candidate));
-                w->thread->window = candidate;
-                w->thread->windowSize = candidate->size();
-                w->thread->dpr = float(candidate->effectiveDevicePixelRatio());
-                w->thread->scProxyData = QRhi::updateSwapChainProxyData(rhiSupport->rhiBackend(), candidate);
-                candidate->installEventFilter(this);
-                if (auto *controller = wd->animationController.get();
-                    controller->thread() != w->thread)
-                    controller->moveToThread(w->thread);
-                w->thread->active.store(true, std::memory_order_relaxed);
-                if (w->thread->thread() == QThread::currentThread()) {
-                    w->thread->sgrc->moveToThread(w->thread);
-                    w->thread->moveToThread(w->thread);
-                }
-                w->thread->prewarmed = true;
-                w->thread->start();
+                auto *thread = QSGRenderThread::registerWindow(this, candidate)->thread;
+                thread->prepareForStart(candidate);
+                thread->prewarmed = true;
+                thread->start();
             }
-        } else if (w->thread->prewarmed) {
-            if (safeWindow->isVisible())
-                qCDebug(QSG_LOG_RENDERLOOP) << "- already pre-warmed";
-            else
-                handleObscurity(w);
+        } else if (w->thread->prewarmed && safeWindow->isVisible()) {
+            qCDebug(QSG_LOG_RENDERLOOP) << "- already pre-warmed";
         } else {
             handleObscurity(w);
         }
@@ -1301,66 +1269,35 @@ void QSGThreadedRenderLoop::exposureChanged(QQuickWindow *window)
 
 void QSGThreadedRenderLoop::handleExposure(QQuickWindow *window)
 {
-    auto it = std::ranges::find(m_windows, window, &Window::window);
-    Window *w = nullptr;
-    if (it != m_windows.end()) {
-        w = &*it;
-        w->thread->prewarmed = false;
-        w->thread->surfaceAboutToBeDestroyed.store(false, std::memory_order_release);
-        w->thread->surfaceExposed.store(true, std::memory_order_release);
-        if (!QQuickWindowPrivate::get(window)->updatesEnabled) return;
-    } else {
-        auto *wd = QQuickWindowPrivate::get(window);
-        auto *renderContext = wd->context;
-        pendingRenderContexts.remove(renderContext);
-        m_windows.emplace_back();
-        w = &m_windows.back();
-        w->window = window;
-        w->actualWindowFormat = window->format();
-        w->thread = new QSGRenderThread(this, renderContext);
-        w->updateDuringSync = false;
-        w->badVSync = false;
-        w->psTimeAccumulator = 0.0f;
-        w->psTimeSampleCount = 0;
-        w->timeBetweenPolishAndSyncs.start();
+    Window *w = windowFor(window);
+    const bool known = w != nullptr;
+    if (!known)
+        w = QSGRenderThread::registerWindow(this, window);
+    auto *thread = w->thread;
+    thread->prewarmed = false;
+    thread->surfaceAboutToBeDestroyed.store(false, std::memory_order_release);
+    thread->surfaceExposed.store(true, std::memory_order_release);
+    if (known && !QQuickWindowPrivate::get(window)->updatesEnabled)
+        return;
+    if (!window->handle()) {
+        window->create();
+        w = windowFor(window);
+        if (!w || w->thread != thread)
+            return;
     }
-    w->thread->prewarmed = false;
-    w->thread->surfaceAboutToBeDestroyed.store(false, std::memory_order_release);
-    w->thread->surfaceExposed.store(true, std::memory_order_release);
-    if (!w->window->handle()) window->create();
-    if (!w->thread->isRunning()) {
-        w->thread->window = window;
-        if (!w->thread->rhi) {
-            auto *rhiSupport = QSGRhiSupport::instance();
-            if (!w->thread->offscreenSurface)
-                w->thread->offscreenSurface.reset(rhiSupport->maybeCreateOffscreenSurface(window));
-            w->thread->windowSize = window->size();
-            w->thread->dpr = float(window->effectiveDevicePixelRatio());
-            w->thread->scProxyData = QRhi::updateSwapChainProxyData(rhiSupport->rhiBackend(), window);
-            window->installEventFilter(this);
-        }
-        if (auto *controller = QQuickWindowPrivate::get(w->window)->animationController.get();
-            controller->thread() != w->thread)
-            controller->moveToThread(w->thread);
-        w->thread->active.store(true, std::memory_order_relaxed);
-        if (w->thread->thread() == QThread::currentThread()) {
-            w->thread->sgrc->moveToThread(w->thread);
-            w->thread->moveToThread(w->thread);
-        }
-        w->thread->postEvent(WMExposedEvent(window));
-        const auto previous = w->thread->rhiState.fetch_or(QSGRenderThread::ExposePending,
-                                                            std::memory_order_acq_rel);
-        w->thread->start();
+    const bool startThread = !thread->isRunning();
+    if (startThread)
+        thread->prepareForStart(window);
+    thread->postEvent(WMExposedEvent(window));
+    const auto previous = thread->rhiState.fetch_or(QSGRenderThread::ExposePending,
+                                                     std::memory_order_acq_rel);
+    if (startThread) {
+        thread->start();
         if (previous & QSGRenderThread::RhiReady)
             QMetaObject::invokeMethod(window, &QQuickWindow::requestUpdate, Qt::QueuedConnection);
-    } else {
-        w->thread->postEvent(WMExposedEvent(window));
-        const auto previous = w->thread->rhiState.fetch_or(QSGRenderThread::ExposePending,
-                                                            std::memory_order_acq_rel);
-        if (previous & QSGRenderThread::RhiReady) {
-            w->thread->rhiState.fetch_and(~QSGRenderThread::ExposePending, std::memory_order_acq_rel);
-            polishAndSync(w, true);
-        }
+    } else if (previous & QSGRenderThread::RhiReady) {
+        thread->rhiState.fetch_and(~QSGRenderThread::ExposePending, std::memory_order_acq_rel);
+        polishAndSync(w, true);
     }
     startOrStopAnimationTimer();
 }
@@ -1433,7 +1370,7 @@ void QSGThreadedRenderLoop::maybeUpdate(QQuickWindow *window)
         maybeUpdate(w);
         return;
     }
-    if (!window->isExposed()) {
+    if (window->isVisible() && !window->isExposed()) {
         if (!window->handle())
             window->create();
         exposureChanged(window);
@@ -1656,13 +1593,13 @@ void QSGThreadedRenderLoop::polishAndSync(Window *w, bool inExpose)
         return;
     }
 
-    QRhiSwapChainProxyData scProxyData =
+    const auto scProxyData =
             QRhi::updateSwapChainProxyData(QSGRhiSupport::instance()->rhiBackend(), window);
 
     qCDebug(QSG_LOG_RENDERLOOP, "- lock for sync");
     {
         const uint64_t serial = ++w->thread->lastPostedSyncSerial;
-        w->thread->postEvent(WMSyncEvent(window, inExpose, std::move(scProxyData), serial));
+        w->thread->postEvent(WMSyncEvent(window, inExpose, scProxyData, serial));
 
         if (profileFrames)
             waitTime = timer.nsecsElapsed();
