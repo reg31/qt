@@ -89,7 +89,7 @@ jobs:
           #version: 15.2.0
 
       - name: Configure Vulkan SDK
-        uses: stephengold/setup-vulkan-sdk@v1.2.1
+        uses: stephengold/setup-vulkan-sdk@a8427448f38c3deda78888fec96f76bdac1dd901
         with:
           vulkan-query-version: latest
           vulkan-components: Vulkan-Headers, Vulkan-Loader
