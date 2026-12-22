@@ -347,7 +347,8 @@ jobs:
 
   build-macos:
     needs: setup
-    runs-on: macos-latest
+    #runs-on: macos-latest
+    runs-on:  xcode-27
     strategy:
       matrix:
         build_type: [release]
